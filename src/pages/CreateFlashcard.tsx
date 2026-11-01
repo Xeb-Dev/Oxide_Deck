@@ -24,12 +24,15 @@ import {
 } from "../services/pdf";
 
 import { 
-  Sparkles, Globe, Camera, Plus, Play, Trash, X, Zap, Image as ImageIcon, ImagePlus
+  Sparkles, Globe, Camera, Plus, Play, Trash, X, Zap, Image as ImageIcon, ImagePlus, AlertTriangle, CheckCircle2, FileText
 } from "lucide-react";
 
 import EmojiPicker from "../components/EmojiPicker";
 import { PdfViewer, PdfSnippet } from "../components/PDFViewer";
 import StatusBanner, { StatusVariant } from "../components/StatusBanner";
+import { emitToast } from "../services/notificationService";
+
+const DRAFT_STORAGE_KEY = "oxide_deck_flashcard_creation_draft";
 
 interface StatusState {
   message: string;
@@ -39,18 +42,33 @@ interface StatusState {
 interface CreateFlashcardProps {
   currentNav?: {
     page: string;
+    deckId?: string;
     createTab?: 'manual' | 'ai-text' | 'ai-url' | 'ai-camera' | 'ai-pdf';
   };
   onSidebarRefresh?: () => void;
+  onUnsavedChange?: (hasUnsaved: boolean) => void;
 }
 
 type ReviewFlashcard = GeneratedFlashcard | PdfGeneratedFlashcard;
 
-export default function CreateFlashcard({ currentNav, onSidebarRefresh }: CreateFlashcardProps) {
+export default function CreateFlashcard({ currentNav, onSidebarRefresh, onUnsavedChange }: CreateFlashcardProps) {
 
   const [decks, setDecks] = useState<Deck[]>([]);
 
-  const [selectedDeckId, setSelectedDeckId] = useState("");
+  const [selectedDeckId, setSelectedDeckId] = useState(currentNav?.deckId || "");
+
+  const [targetDeckError, setTargetDeckError] = useState(false);
+  const [frontError, setFrontError] = useState(false);
+  const [backError, setBackError] = useState(false);
+
+  const deckSelectRef = useRef<HTMLSelectElement>(null);
+  const reviewDeckSelectRef = useRef<HTMLSelectElement>(null);
+  const frontInputRef = useRef<HTMLTextAreaElement>(null);
+  const backInputRef = useRef<HTMLTextAreaElement>(null);
+  const deckBarRef = useRef<HTMLDivElement>(null);
+
+  const [draftRestoredAt, setDraftRestoredAt] = useState<string | null>(null);
+  const [showOnboardingDeckPrompt, setShowOnboardingDeckPrompt] = useState(false);
 
   const [activeTab, setActiveTab] = useState<'manual' | 'ai-text' | 'ai-url' | 'ai-camera' | 'ai-pdf'>(
     currentNav?.createTab || 'manual'
@@ -62,23 +80,32 @@ export default function CreateFlashcard({ currentNav, onSidebarRefresh }: Create
     }
   }, [currentNav?.createTab]);
 
+  React.useEffect(() => {
+    if (currentNav?.deckId && decks.some(d => d.id === currentNav.deckId)) {
+      setSelectedDeckId(currentNav.deckId);
+      setTargetDeckError(false);
+    }
+  }, [currentNav?.deckId, decks]);
 
   const [loading, setLoading] = useState(false);
 
   const [status, setStatus] = useState<StatusState | null>(null);
 
-
-
   const showStatus = (message: string, variant: StatusVariant = "info", autoDismissMs?: number) => {
-
     setStatus({ message, variant });
-
-    if (autoDismissMs) {
-
-      setTimeout(() => setStatus(null), autoDismissMs);
-
+    if (variant === "error") {
+      emitToast("Error", message, "error");
+    } else if (variant === "warning") {
+      emitToast("Attention", message, "warning");
     }
+    if (autoDismissMs) {
+      setTimeout(() => setStatus(null), autoDismissMs);
+    }
+  };
 
+  const triggerTargetDeckError = () => {
+    setTargetDeckError(true);
+    setTimeout(() => setTargetDeckError(false), 2500);
   };
 
 
@@ -154,18 +181,61 @@ export default function CreateFlashcard({ currentNav, onSidebarRefresh }: Create
 
 
   React.useEffect(() => {
-
     loadData();
-
   }, []);
 
   const loadData = async () => {
     try {
       const d = await getDecks();
       setDecks(d);
-      if (d.length > 0) {
-        setSelectedDeckId(d[0].id);
+
+      let draftDeckId: string | undefined;
+      try {
+        const rawDraft = localStorage.getItem(DRAFT_STORAGE_KEY);
+        if (rawDraft) {
+          const draft = JSON.parse(rawDraft);
+          if (draft && typeof draft === "object") {
+            let hasRestoredContent = false;
+            if (draft.manualFront) { setManualFront(draft.manualFront); hasRestoredContent = true; }
+            if (draft.manualBack) { setManualBack(draft.manualBack); hasRestoredContent = true; }
+            if (draft.manualTags) { setManualTags(draft.manualTags); }
+            if (draft.frontImageUrl) { setFrontImageUrl(draft.frontImageUrl); hasRestoredContent = true; }
+            if (draft.backImageUrl) { setBackImageUrl(draft.backImageUrl); hasRestoredContent = true; }
+            if (draft.aiText) { setAiText(draft.aiText); hasRestoredContent = true; }
+            if (draft.aiUrl) { setAiUrl(draft.aiUrl); hasRestoredContent = true; }
+            if (Array.isArray(draft.extractedCards) && draft.extractedCards.length > 0) {
+              setExtractedCards(draft.extractedCards);
+              setSelectedCardIndexes(draft.selectedCardIndexes || buildSelectedCardMap(draft.extractedCards));
+              hasRestoredContent = true;
+            }
+            if (draft.activeTab) {
+              setActiveTab(draft.activeTab);
+            }
+            if (draft.selectedDeckId) {
+              draftDeckId = draft.selectedDeckId;
+            }
+            if (hasRestoredContent && draft.savedAt) {
+              const timeStr = new Date(draft.savedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+              setDraftRestoredAt(timeStr);
+              emitToast("Draft Restored", `Recovered unsaved cards & inputs from ${timeStr}.`, "info");
+            }
+          }
+        }
+      } catch (err) {
+        console.warn("Failed to load flashcard draft:", err);
       }
+
+      if (currentNav?.deckId && d.some(deck => deck.id === currentNav.deckId)) {
+        setSelectedDeckId(currentNav.deckId);
+      } else if (draftDeckId && d.some(deck => deck.id === draftDeckId)) {
+        setSelectedDeckId(draftDeckId);
+      } else if (d.length > 0) {
+        setSelectedDeckId(d[0].id);
+      } else {
+        setSelectedDeckId("");
+        setShowOnboardingDeckPrompt(true);
+      }
+
       const f = await getFolders();
       setFolders(f);
       if (f.length > 0) {
@@ -178,27 +248,128 @@ export default function CreateFlashcard({ currentNav, onSidebarRefresh }: Create
     }
   };
 
+  // Synchronize draft to localStorage and notify parent of unsaved status
+  React.useEffect(() => {
+    const hasUnsaved = Boolean(
+      manualFront.trim() ||
+      manualBack.trim() ||
+      frontImageUrl ||
+      backImageUrl ||
+      aiText.trim() ||
+      aiUrl.trim() ||
+      extractedCards.length > 0 ||
+      capturedImage ||
+      pdfFileData
+    );
 
+    if (onUnsavedChange) {
+      onUnsavedChange(hasUnsaved);
+    }
+
+    if (hasUnsaved) {
+      const draft = {
+        manualFront,
+        manualBack,
+        manualTags,
+        frontImageUrl,
+        backImageUrl,
+        aiText,
+        aiUrl,
+        extractedCards,
+        selectedCardIndexes,
+        activeTab,
+        selectedDeckId,
+        savedAt: Date.now(),
+      };
+      try {
+        localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(draft));
+      } catch (err) {
+        try {
+          const minimalDraft = { ...draft, frontImageUrl: null, backImageUrl: null };
+          localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(minimalDraft));
+        } catch {
+          // ignore
+        }
+      }
+    } else {
+      localStorage.removeItem(DRAFT_STORAGE_KEY);
+    }
+  }, [
+    manualFront,
+    manualBack,
+    manualTags,
+    frontImageUrl,
+    backImageUrl,
+    aiText,
+    aiUrl,
+    extractedCards,
+    selectedCardIndexes,
+    activeTab,
+    selectedDeckId,
+    capturedImage,
+    pdfFileData,
+  ]);
+
+  const handleClearDraft = () => {
+    localStorage.removeItem(DRAFT_STORAGE_KEY);
+    setManualFront("");
+    setManualBack("");
+    setManualTags("");
+    setFrontImageUrl(null);
+    setBackImageUrl(null);
+    setAiText("");
+    setAiUrl("");
+    setExtractedCards([]);
+    setSelectedCardIndexes({});
+    setCapturedImage(null);
+    setDraftRestoredAt(null);
+    if (onUnsavedChange) {
+      onUnsavedChange(false);
+    }
+    showStatus("Draft discarded.", "info", 2000);
+    emitToast("Draft Cleared", "Unsaved draft inputs have been cleared.", "info");
+  };
+
+  const openCreateDeckModal = () => {
+    setNewDeckName("");
+    setNewDeckIcon("🎴");
+    setNewDeckDesc("");
+    if (folders.length > 0) {
+      setNewDeckFolderId(folders[0].id);
+    } else {
+      setNewDeckFolderId("none");
+    }
+    setShowNewDeckModal(true);
+  };
+
+  const closeCreateDeckModal = () => {
+    setShowNewDeckModal(false);
+    if (selectedDeckId === "create_new_deck_trigger") {
+      setSelectedDeckId(decks.length > 0 ? decks[0].id : "");
+    }
+  };
 
   const handleCreateNewDeck = async (e: React.FormEvent) => {
-
     e.preventDefault();
-
-    if (!newDeckName.trim()) return;
-
-
+    if (!newDeckName.trim()) {
+      showStatus("Please enter a deck name.", "warning");
+      return;
+    }
 
     try {
-
       const folderIdVal = newDeckFolderId === "none" || !newDeckFolderId ? null : newDeckFolderId;
-      const created = await createDeck(newDeckName, folderIdVal, newDeckIcon, newDeckDesc);
+      const created = await createDeck(newDeckName.trim(), folderIdVal, newDeckIcon, newDeckDesc.trim());
       const d = await getDecks();
       setDecks(d);
       setSelectedDeckId(created.id);
       setShowNewDeckModal(false);
+      setShowOnboardingDeckPrompt(false);
+      setTargetDeckError(false);
       if (onSidebarRefresh) {
         onSidebarRefresh();
       }
+      showStatus(`Created and selected deck "${created.name}"!`, "success", 4000);
+      emitToast("Deck Created", `Deck "${created.name}" created and set as destination.`, "success");
     } catch (err) {
       console.error(err);
       showStatus("Failed to create deck: " + (err instanceof Error ? err.message : String(err)), "error");
@@ -255,16 +426,32 @@ export default function CreateFlashcard({ currentNav, onSidebarRefresh }: Create
   const handleManualSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!manualFront.trim() && !frontImageUrl) {
+      setFrontError(true);
+      setTimeout(() => setFrontError(false), 2500);
+      frontInputRef.current?.focus();
       showStatus("Please provide text or an image for the Front side.", "warning");
+      emitToast("Front Side Required", "Please write a term/question or drop an image for the front face.", "warning");
       return;
     }
     if (!manualBack.trim() && !backImageUrl) {
+      setBackError(true);
+      setTimeout(() => setBackError(false), 2500);
+      backInputRef.current?.focus();
       showStatus("Please provide text or an image for the Back side.", "warning");
+      emitToast("Back Side Required", "Please write an answer/definition or drop an image for the back face.", "warning");
       return;
     }
 
     if (!selectedDeckId) {
-      showStatus("Please create a deck first before adding flashcards.", "warning");
+      triggerTargetDeckError();
+      if (decks.length === 0) {
+        openCreateDeckModal();
+      } else {
+        deckSelectRef.current?.focus();
+        deckSelectRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }
+      showStatus("Please select or create a destination deck before saving flashcards.", "warning");
+      emitToast("Destination Deck Required", "Please select or create a deck before saving your flashcard.", "warning");
       return;
     }
 
@@ -276,7 +463,12 @@ export default function CreateFlashcard({ currentNav, onSidebarRefresh }: Create
       setManualTags("");
       setFrontImageUrl(null);
       setBackImageUrl(null);
-      showStatus("Flashcard created successfully!", "success", 3000);
+      setFrontError(false);
+      setBackError(false);
+      
+      const targetDeckName = decks.find(d => d.id === selectedDeckId)?.name || "target deck";
+      showStatus(`Flashcard saved successfully to "${targetDeckName}"!`, "success", 3000);
+      emitToast("Card Created", `Flashcard saved to "${targetDeckName}"!`, "success");
     } catch (e) {
       console.error(e);
       showStatus("Failed to save flashcard to database.", "error");
@@ -357,7 +549,11 @@ export default function CreateFlashcard({ currentNav, onSidebarRefresh }: Create
 
   const handleScanText = async () => {
 
-    if (!aiText.trim()) return;
+    if (!aiText.trim()) {
+      showStatus("Please paste or type study notes into the text box before scanning.", "warning");
+      emitToast("Input Required", "Paste study notes or text into the box before scanning.", "warning");
+      return;
+    }
 
     try {
 
@@ -388,14 +584,13 @@ export default function CreateFlashcard({ currentNav, onSidebarRefresh }: Create
       setSelectedCardIndexes(initialSelect);
 
       showStatus(`Successfully extracted ${cards.length} cards! Review below.`, "success");
+      emitToast("Extraction Complete", `Successfully extracted ${cards.length} cards! Review below.`, "success");
 
     } catch (e: any) {
 
       console.error(e);
 
       showStatus(e.message || "Failed to scan text. Verify your API keys in Settings.", "error");
-
-      setStatus(null);
 
     } finally {
 
@@ -551,7 +746,11 @@ export default function CreateFlashcard({ currentNav, onSidebarRefresh }: Create
 
   // AI URL PARSER
   const handleScanUrl = async () => {
-    if (!aiUrl.trim()) return;
+    if (!aiUrl.trim()) {
+      showStatus("Please enter a webpage URL to scan.", "warning");
+      emitToast("URL Required", "Enter a valid webpage address (e.g. Wikipedia).", "warning");
+      return;
+    }
 
     try {
       setLoading(true);
@@ -576,10 +775,10 @@ export default function CreateFlashcard({ currentNav, onSidebarRefresh }: Create
       setExtractedCards(cards);
       setSelectedCardIndexes(buildSelectedCardMap(cards));
       showStatus(`Extracted ${cards.length} cards from web article! Review below.`, "success");
+      emitToast("Extraction Complete", `Extracted ${cards.length} cards from web article. Review below.`, "success");
     } catch (e: any) {
       console.error(e);
       showStatus(e.message || "Failed to scan URL. Verify the webpage is public and your API configuration.", "error");
-      setStatus(null);
     } finally {
       setLoading(false);
     }
@@ -696,55 +895,35 @@ export default function CreateFlashcard({ currentNav, onSidebarRefresh }: Create
 
 
   const handleScanImage = async () => {
-
-    if (!capturedImage) return;
+    if (!capturedImage) {
+      showStatus("Please capture a photo or choose an image file first.", "warning");
+      emitToast("Image Required", "Take a picture or choose an image file to scan.", "warning");
+      return;
+    }
 
     try {
-
       setLoading(true);
-
       showStatus("Multimodal AI is analyzing the page image...", "info");
-
       setExtractedCards([]);
 
-
-
       // Split base64 meta info
-
       const base64Data = capturedImage.split(',')[1];
-
       const mimeType = capturedImage.split(',')[0].split(':')[1].split(';')[0];
 
-
-
       const cards = await scanImageForFlashcards(base64Data, mimeType);
-
       setExtractedCards(cards);
 
-
-
       // Auto select all
-
       const initialSelect: Record<number, boolean> = {};
-
       cards.forEach((_, idx) => {
-
         initialSelect[idx] = true;
-
       });
-
       setSelectedCardIndexes(initialSelect);
-
       showStatus(`Image scanned successfully! Extracted ${cards.length} cards.`, "success");
-
+      emitToast("Scan Complete", `Extracted ${cards.length} cards from image. Review below.`, "success");
     } catch (e: any) {
-
       console.error(e);
-
       showStatus(e.message || "Failed to scan image. Ensure the image is clear and you have API credits/keys configured.", "error");
-
-      setStatus(null);
-
     } finally {
 
       setLoading(false);
@@ -759,75 +938,63 @@ export default function CreateFlashcard({ currentNav, onSidebarRefresh }: Create
 
   const handleImportSelected = async () => {
     if (!selectedDeckId) {
-      showStatus("Please select a target deck first.", "warning");
+      triggerTargetDeckError();
+      if (decks.length === 0) {
+        openCreateDeckModal();
+      } else {
+        reviewDeckSelectRef.current?.focus();
+      }
+      showStatus("Please choose or create a destination deck before saving extracted cards.", "warning");
+      emitToast("Destination Deck Required", "Please choose or create a deck before saving your flashcards.", "warning");
       return;
     }
 
     const importList = extractedCards.filter((_, idx) => selectedCardIndexes[idx]);
 
     if (importList.length === 0) {
-      showStatus("No cards selected for import.", "warning");
+      showStatus("No cards selected. Check at least one card in the list below to save.", "warning");
+      emitToast("No Cards Selected", "Please select at least one card checkbox to import.", "warning");
       return;
     }
 
     try {
-
       setLoading(true);
-
       showStatus(`Importing ${importList.length} cards...`, "info");
 
       for (const card of importList) {
-
         await createFlashcard(
-
           selectedDeckId,
-
           card.front,
-
           card.back,
-
           card.tags || "",
-
           card.image_url || card.front_image_url || null,
-
           card.front_image_url || null,
-
           card.back_image_url || null
-
         );
-
       }
 
       setExtractedCards([]);
-
       setSelectedCardIndexes({});
-
       setPdfSourceCards([]);
-
       setPdfHighlightMap({});
-
       setCapturedImage(null);
-
       setAiText("");
-
       setAiUrl("");
+      setDraftRestoredAt(null);
+      localStorage.removeItem(DRAFT_STORAGE_KEY);
+      if (onUnsavedChange) {
+        onUnsavedChange(false);
+      }
 
-      showStatus(`Successfully imported ${importList.length} flashcards to target deck!`, "success", 3000);
-
+      const targetDeckName = decks.find(d => d.id === selectedDeckId)?.name || "target deck";
+      showStatus(`Successfully imported ${importList.length} flashcards to "${targetDeckName}"!`, "success", 4000);
+      emitToast("Cards Saved", `Successfully imported ${importList.length} flashcards to "${targetDeckName}"!`, "success");
     } catch (e) {
-
       console.error(e);
-
       showStatus("Import failed during database insertion.", "error");
-
-      setStatus(null);
-
     } finally {
-
       setLoading(false);
-
     }
-
   };
 
 
@@ -899,7 +1066,7 @@ export default function CreateFlashcard({ currentNav, onSidebarRefresh }: Create
 
       <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
 
-        <div className="page-emoji">✨</div>
+        <div className="page-emoji">âœ¨</div>
 
         <h1 className="page-title">Create Flashcards</h1>
 
@@ -913,96 +1080,128 @@ export default function CreateFlashcard({ currentNav, onSidebarRefresh }: Create
 
 
 
+      {/* Draft Restored Banner */}
+      {draftRestoredAt && (
+        <div className="draft-restored-banner">
+          <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+            <FileText size={18} color="var(--accent-color)" style={{ flexShrink: 0 }} />
+            <span>
+              <strong>Unsaved Draft Restored</strong> (from {draftRestoredAt}). Your flashcard content was safely recovered.
+            </span>
+          </div>
+          <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
+            <button 
+              type="button" 
+              className="notion-btn secondary" 
+              style={{ padding: "4px 10px", fontSize: "0.8rem", color: "var(--danger-color)" }}
+              onClick={handleClearDraft}
+            >
+              Discard Draft
+            </button>
+            <button 
+              type="button" 
+              className="theme-toggle-btn" 
+              style={{ padding: "4px" }} 
+              onClick={() => setDraftRestoredAt(null)}
+              title="Dismiss notice"
+            >
+              <X size={14} />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Onboarding Callout if 0 Decks exist */}
+      {decks.length === 0 && (
+        <div className="onboarding-deck-callout">
+          <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
+            <AlertTriangle size={20} color="var(--warning-color)" style={{ flexShrink: 0 }} />
+            <div style={{ display: "flex", flexDirection: "column", gap: "2px" }}>
+              <span style={{ fontWeight: 700, fontSize: "0.95rem" }}>Step 1: Create a Destination Deck</span>
+              <span style={{ fontSize: "0.85rem", color: "var(--text-secondary)" }}>
+                You have not created any decks yet. Create your first deck so your flashcards have a place to live.
+              </span>
+            </div>
+          </div>
+          <button 
+            type="button" 
+            className="notion-btn" 
+            onClick={openCreateDeckModal}
+            style={{ display: "flex", alignItems: "center", gap: "6px", whiteSpace: "nowrap" }}
+          >
+            <Plus size={16} /> Create a Deck
+          </button>
+        </div>
+      )}
+
       {/* Target Deck selector */}
-
       <div 
-
+        ref={deckBarRef}
         style={{ 
-
-          border: "1px solid var(--border-color)", 
-
+          border: targetDeckError ? "2px solid var(--danger-color)" : "1px solid var(--border-color)", 
           borderRadius: "8px", 
-
           padding: "16px",
-
-          backgroundColor: "var(--bg-secondary)",
-
+          backgroundColor: targetDeckError ? "rgba(225, 29, 72, 0.05)" : "var(--bg-secondary)",
           display: "flex",
-
           alignItems: "center",
-
           justifyContent: "space-between",
-
-          gap: "16px"
-
+          flexWrap: "wrap",
+          gap: "16px",
+          transition: "all 0.2s ease",
         }}
-
+        className={targetDeckError ? "field-shake" : ""}
       >
-
         <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
-
-          <span style={{ fontSize: "0.8rem", fontWeight: 700, textTransform: "uppercase", color: "var(--text-muted)" }}>Target Deck</span>
-
+          <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+            <span style={{ fontSize: "0.8rem", fontWeight: 700, textTransform: "uppercase", color: targetDeckError ? "var(--danger-color)" : "var(--text-muted)" }}>Target Deck</span>
+            {targetDeckError && (
+              <span style={{ fontSize: "0.75rem", fontWeight: 700, color: "var(--danger-color)", display: "flex", alignItems: "center", gap: "4px" }}>
+                <AlertTriangle size={13} /> Required
+              </span>
+            )}
+          </div>
           <span style={{ fontSize: "0.88rem", color: "var(--text-secondary)" }}>Where new cards will be saved</span>
-
         </div>
 
-        <select 
-
-          className="notion-input" 
-
-          style={{ maxWidth: "300px" }}
-
-          value={selectedDeckId}
-
-          onChange={(e) => {
-
-            const val = e.target.value;
-
-            if (val === "create_new_deck_trigger") {
-
-              setNewDeckName("");
-
-              setNewDeckIcon("🎴");
-
-              setNewDeckDesc("");
-
-              if (folders.length > 0) {
-
-                setNewDeckFolderId(folders[0].id);
-
+        <div style={{ display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" }}>
+          <select 
+            ref={deckSelectRef}
+            className={`notion-input ${targetDeckError && !selectedDeckId ? 'field-error field-shake' : ''}`} 
+            style={{ minWidth: "220px", maxWidth: "300px" }}
+            value={selectedDeckId}
+            onChange={(e) => {
+              const val = e.target.value;
+              if (val === "create_new_deck_trigger") {
+                openCreateDeckModal();
               } else {
-
-                setNewDeckFolderId("none");
-
+                setSelectedDeckId(val);
+                setTargetDeckError(false);
               }
+            }}
+          >
+            {decks.length === 0 ? (
+              <option value="" disabled>-- No Decks Available (Create one) --</option>
+            ) : (
+              <option value="" disabled>-- Select Destination Deck --</option>
+            )}
+            {decks.map(d => (
+              <option key={d.id} value={d.id}>{d.icon} {d.name}</option>
+            ))}
+            <option value="create_new_deck_trigger" style={{ fontWeight: "bold", color: "var(--accent-color)" }}>
+              + Create New Deck...
+            </option>
+          </select>
 
-              setShowNewDeckModal(true);
-
-            } else {
-
-              setSelectedDeckId(val);
-
-            }
-
-          }}
-
-        >
-
-          {decks.map(d => (
-
-            <option key={d.id} value={d.id}>{d.icon} {d.name}</option>
-
-          ))}
-
-          <option value="create_new_deck_trigger" style={{ fontWeight: "bold", color: "var(--accent-color)" }}>
-
-            + Create New Deck...
-
-          </option>
-
-        </select>
-
+          <button
+            type="button"
+            className="notion-btn secondary"
+            onClick={openCreateDeckModal}
+            title="Create a new deck without leaving this page"
+            style={{ display: "flex", alignItems: "center", gap: "6px", whiteSpace: "nowrap" }}
+          >
+            <Plus size={15} /> New Deck
+          </button>
+        </div>
       </div>
 
 
@@ -1138,10 +1337,14 @@ export default function CreateFlashcard({ currentNav, onSidebarRefresh }: Create
                 </label>
               </label>
               <textarea 
-                className="notion-input" 
+                ref={frontInputRef}
+                className={`notion-input ${frontError ? 'field-error field-shake' : ''}`} 
                 rows={3} 
                 value={manualFront}
-                onChange={(e) => setManualFront(e.target.value)}
+                onChange={(e) => {
+                  setManualFront(e.target.value);
+                  if (frontError) setFrontError(false);
+                }}
                 onDragOver={(e) => { e.preventDefault(); setIsDraggingOverFront(true); }}
                 onDragLeave={(e) => { e.preventDefault(); setIsDraggingOverFront(false); }}
                 onDrop={(e) => handleDropSide(e, 'front')}
@@ -1190,10 +1393,14 @@ export default function CreateFlashcard({ currentNav, onSidebarRefresh }: Create
                 </label>
               </label>
               <textarea 
-                className="notion-input" 
+                ref={backInputRef}
+                className={`notion-input ${backError ? 'field-error field-shake' : ''}`} 
                 rows={4} 
                 value={manualBack}
-                onChange={(e) => setManualBack(e.target.value)}
+                onChange={(e) => {
+                  setManualBack(e.target.value);
+                  if (backError) setBackError(false);
+                }}
                 onDragOver={(e) => { e.preventDefault(); setIsDraggingOverBack(true); }}
                 onDragLeave={(e) => { e.preventDefault(); setIsDraggingOverBack(false); }}
                 onDrop={(e) => handleDropSide(e, 'back')}
@@ -1231,9 +1438,23 @@ export default function CreateFlashcard({ currentNav, onSidebarRefresh }: Create
               />
             </div>
 
-            <button type="submit" className="notion-btn" disabled={loading} style={{ alignSelf: "flex-start" }}>
-              <Plus size={16} /> Save Flashcard
-            </button>
+            <div style={{ display: "flex", alignItems: "center", gap: "14px", flexWrap: "wrap" }}>
+              <button type="submit" className="notion-btn" disabled={loading}>
+                <Plus size={16} /> Save Flashcard
+              </button>
+              {!selectedDeckId && (
+                <span style={{ fontSize: "0.84rem", color: "var(--warning-color)", display: "flex", alignItems: "center", gap: "6px" }}>
+                  <AlertTriangle size={15} /> Destination deck required (choose above or{" "}
+                  <button 
+                    type="button" 
+                    onClick={openCreateDeckModal} 
+                    style={{ background: "none", border: "none", color: "var(--accent-color)", textDecoration: "underline", cursor: "pointer", padding: 0, font: "inherit", fontWeight: 600 }}
+                  >
+                    create a deck now
+                  </button>)
+                </span>
+              )}
+            </div>
           </form>
         )}
 
@@ -1583,30 +1804,80 @@ export default function CreateFlashcard({ currentNav, onSidebarRefresh }: Create
         {/* REVIEW EXTRACTED CARDS FOR IMPORT */}
 
         {extractedCards.length > 0 && (
-
           <div style={{ display: "flex", flexDirection: "column", gap: "16px", border: "1px solid var(--border-color)", borderRadius: "10px", padding: "20px", backgroundColor: "var(--bg-secondary)" }}>
-
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "12px" }}>
               <div style={{ display: "flex", flexDirection: "column" }}>
-
                 <span style={{ fontWeight: 700, fontSize: "1.1rem" }}>Review Extracted Cards</span>
-
                 <span style={{ fontSize: "0.8rem", color: "var(--text-secondary)" }}>
-
                   Make edits, select the cards you want, and save them.
-
                 </span>
-
               </div>
 
-              <button className="notion-btn" onClick={handleImportSelected} disabled={loading}>
+              <div style={{ display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" }}>
+                <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                  <span style={{ fontSize: "0.82rem", fontWeight: 600, color: "var(--text-secondary)" }}>Target:</span>
+                  <select
+                    ref={reviewDeckSelectRef}
+                    className={`notion-input ${targetDeckError && !selectedDeckId ? 'field-error field-shake' : ''}`}
+                    style={{ minWidth: "170px", maxWidth: "230px", padding: "6px 10px", fontSize: "0.85rem" }}
+                    value={selectedDeckId}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (val === "create_new_deck_trigger") {
+                        openCreateDeckModal();
+                      } else {
+                        setSelectedDeckId(val);
+                        setTargetDeckError(false);
+                      }
+                    }}
+                  >
+                    {decks.length === 0 ? (
+                      <option value="" disabled>-- No Decks Available --</option>
+                    ) : (
+                      <option value="" disabled>-- Select Target Deck --</option>
+                    )}
+                    {decks.map(d => (
+                      <option key={d.id} value={d.id}>{d.icon} {d.name}</option>
+                    ))}
+                    <option value="create_new_deck_trigger" style={{ fontWeight: "bold", color: "var(--accent-color)" }}>
+                      + Create New Deck...
+                    </option>
+                  </select>
 
-                Save Selected ({Object.values(selectedCardIndexes).filter(Boolean).length})
+                  <button
+                    type="button"
+                    className="notion-btn secondary"
+                    onClick={openCreateDeckModal}
+                    title="Create a new deck"
+                    style={{ padding: "6px 10px", fontSize: "0.82rem", whiteSpace: "nowrap" }}
+                  >
+                    <Plus size={14} /> New Deck
+                  </button>
+                </div>
 
-              </button>
-
+                <button 
+                  className={`notion-btn ${!selectedDeckId ? 'notion-btn--warning-hint' : ''}`} 
+                  onClick={handleImportSelected} 
+                  disabled={loading}
+                >
+                  Save Selected ({Object.values(selectedCardIndexes).filter(Boolean).length})
+                </button>
+              </div>
             </div>
+
+            {!selectedDeckId && (
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", padding: "12px 16px", backgroundColor: "rgba(245, 158, 11, 0.12)", border: "1px solid rgba(245, 158, 11, 0.4)", borderRadius: "8px", color: "var(--text-primary)", fontSize: "0.88rem", flexWrap: "wrap" }}>
+                <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                  <AlertTriangle size={18} color="var(--warning-color)" style={{ flexShrink: 0 }} />
+                  <span>
+                    <strong>Destination deck required:</strong> Choose a deck above or create a new one to save these {extractedCards.length} flashcard(s).
+                  </span>
+                </div>
+                <button type="button" className="notion-btn" style={{ padding: "4px 12px", fontSize: "0.82rem", whiteSpace: "nowrap" }} onClick={openCreateDeckModal}>
+                  <Plus size={14} /> Create Deck
+                </button>
+              </div>
+            )}
 
 
 
@@ -1761,7 +2032,7 @@ export default function CreateFlashcard({ currentNav, onSidebarRefresh }: Create
 
               <span className="notion-modal-title">Create Deck</span>
 
-              <button className="theme-toggle-btn" onClick={() => setShowNewDeckModal(false)}><X size={16} /></button>
+              <button className="theme-toggle-btn" onClick={closeCreateDeckModal}><X size={16} /></button>
 
             </div>
 
@@ -1845,7 +2116,7 @@ export default function CreateFlashcard({ currentNav, onSidebarRefresh }: Create
 
               <div className="notion-modal-footer">
 
-                <button type="button" className="notion-btn secondary" onClick={() => setShowNewDeckModal(false)}>Cancel</button>
+                <button type="button" className="notion-btn secondary" onClick={closeCreateDeckModal}>Cancel</button>
 
                 <button type="submit" className="notion-btn">Create</button>
 
@@ -1857,6 +2128,54 @@ export default function CreateFlashcard({ currentNav, onSidebarRefresh }: Create
 
         </div>
 
+      )}
+
+      {/* Onboarding Deck Guardrail Modal */}
+      {showOnboardingDeckPrompt && decks.length === 0 && !showNewDeckModal && (
+        <div className="notion-modal-overlay">
+          <div className="notion-modal" style={{ maxWidth: "460px" }}>
+            <div className="notion-modal-header">
+              <span className="notion-modal-title" style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                🎴 Destination Deck Required
+              </span>
+              <button 
+                className="theme-toggle-btn" 
+                onClick={() => setShowOnboardingDeckPrompt(false)}
+                aria-label="Close"
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <div className="notion-modal-content" style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
+              <p style={{ margin: 0, fontSize: "0.92rem", color: "var(--text-primary)", lineHeight: 1.5 }}>
+                You haven't created any flashcard decks yet.
+              </p>
+              <p style={{ margin: 0, fontSize: "0.88rem", color: "var(--text-secondary)", lineHeight: 1.5 }}>
+                In Oxide Deck, every flashcard belongs to a destination deck (e.g. <i>"Biology 101"</i> or <i>"Spanish Vocab"</i>). Create your first deck now so your cards can be saved seamlessly.
+              </p>
+            </div>
+            <div className="notion-modal-footer" style={{ display: "flex", justifyContent: "flex-end", gap: "10px" }}>
+              <button 
+                type="button" 
+                className="notion-btn secondary" 
+                onClick={() => setShowOnboardingDeckPrompt(false)}
+              >
+                I'll Create Later
+              </button>
+              <button 
+                type="button" 
+                className="notion-btn" 
+                onClick={() => {
+                  setShowOnboardingDeckPrompt(false);
+                  openCreateDeckModal();
+                }}
+                style={{ display: "flex", alignItems: "center", gap: "6px" }}
+              >
+                <Plus size={15} /> Create First Deck
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
     </>

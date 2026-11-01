@@ -469,13 +469,14 @@ h2.section-title {
 .status-banner {
   display: flex;
   align-items: flex-start;
-  gap: 10px;
-  padding: 12px 14px;
-  border-radius: 8px;
+  gap: 12px;
+  padding: 14px 16px;
+  border-radius: 10px;
   border: 1px solid transparent;
-  font-size: 0.9rem;
-  font-weight: 500;
+  font-size: 0.95rem;
+  font-weight: 600;
   line-height: 1.5;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.05);
 }
 
 .status-banner__icon,
@@ -505,41 +506,59 @@ h2.section-title {
   display: flex;
   align-items: center;
   justify-content: center;
-  opacity: 0.7;
+  opacity: 0.75;
   transition: opacity var(--transition-fast), background-color var(--transition-fast);
 }
 
 .status-banner__dismiss:hover {
   opacity: 1;
-  background-color: rgba(0, 0, 0, 0.06);
+  background-color: rgba(0, 0, 0, 0.08);
 }
 
 :root.dark .status-banner__dismiss:hover {
-  background-color: rgba(255, 255, 255, 0.08);
+  background-color: rgba(255, 255, 255, 0.12);
 }
 
 .status-banner--success {
-  background-color: var(--success-light);
-  color: var(--success-color);
-  border-color: color-mix(in srgb, var(--success-color) 25%, transparent);
+  background-color: rgba(16, 185, 129, 0.12);
+  color: #065f46;
+  border-color: rgba(16, 185, 129, 0.35);
+}
+
+:root.dark .status-banner--success {
+  background-color: rgba(16, 185, 129, 0.16);
+  color: #34d399;
+  border-color: rgba(16, 185, 129, 0.4);
 }
 
 .status-banner--error {
-  background-color: var(--danger-light);
-  color: var(--danger-color);
-  border-color: color-mix(in srgb, var(--danger-color) 25%, transparent);
+  background-color: rgba(225, 29, 72, 0.12);
+  color: #9f1239;
+  border-color: rgba(225, 29, 72, 0.35);
+}
+
+:root.dark .status-banner--error {
+  background-color: rgba(225, 29, 72, 0.18);
+  color: #fda4af;
+  border-color: rgba(225, 29, 72, 0.45);
 }
 
 .status-banner--warning {
-  background-color: var(--warning-light);
-  color: var(--warning-color);
-  border-color: color-mix(in srgb, var(--warning-color) 25%, transparent);
+  background-color: rgba(245, 158, 11, 0.12);
+  color: #92400e;
+  border-color: rgba(245, 158, 11, 0.35);
+}
+
+:root.dark .status-banner--warning {
+  background-color: rgba(245, 158, 11, 0.18);
+  color: #fcd34d;
+  border-color: rgba(245, 158, 11, 0.45);
 }
 
 .status-banner--info {
   background-color: var(--accent-light);
   color: var(--accent-color);
-  border-color: color-mix(in srgb, var(--accent-color) 25%, transparent);
+  border-color: color-mix(in srgb, var(--accent-color) 30%, transparent);
 }
 
 @keyframes spin {
@@ -3732,4 +3751,61 @@ input[type="number"] {
   background-color: var(--bg-hover) !important;
   transform: translateY(-1px);
 }
+
+/* ==========================================================================
+   FLASHCARD CREATION WORKFLOW & CONTEXTUAL FEEDBACK
+   ========================================================================== */
+
+@keyframes fieldShake {
+  0%, 100% { transform: translateX(0); }
+  20%, 60% { transform: translateX(-5px); }
+  40%, 80% { transform: translateX(5px); }
+}
+
+.field-shake {
+  animation: fieldShake 0.4s ease-in-out !important;
+}
+
+.field-error {
+  border-color: var(--danger-color) !important;
+  box-shadow: 0 0 0 2px rgba(225, 29, 72, 0.25) !important;
+}
+
+.onboarding-deck-callout {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 18px;
+  background-color: rgba(245, 158, 11, 0.1);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  border-radius: 10px;
+  color: var(--text-primary);
+  flex-wrap: wrap;
+  animation: fadeIn 0.3s ease;
+}
+
+:root.dark .onboarding-deck-callout {
+  background-color: rgba(245, 158, 11, 0.14);
+  border-color: rgba(245, 158, 11, 0.4);
+}
+
+.draft-restored-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  background-color: rgba(99, 102, 241, 0.08);
+  border: 1px solid var(--accent-color);
+  border-radius: 8px;
+  font-size: 0.85rem;
+  color: var(--text-primary);
+  animation: fadeIn 0.3s ease;
+}
+
+.notion-btn--warning-hint {
+  border-color: var(--warning-color) !important;
+}
+
 

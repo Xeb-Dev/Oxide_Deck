@@ -35,8 +35,10 @@ function App() {
   });
   
   const [isMockExamActive, setIsMockExamActive] = useState(false);
+  const [hasUnsavedFlashcards, setHasUnsavedFlashcards] = useState(false);
   const [pendingNav, setPendingNav] = useState<NavigationState | null>(null);
   const [showLeaveConfirm, setShowLeaveConfirm] = useState(false);
+  const [showCreateLeaveConfirm, setShowCreateLeaveConfirm] = useState(false);
 
   // A refresh counter to trigger sidebar reloads when database updates occur (adding folders/decks)
   const [sidebarRefreshTrigger, setSidebarRefreshTrigger] = useState(0);
@@ -187,6 +189,13 @@ function App() {
       setShowLeaveConfirm(true);
       return;
     }
+
+    if (currentNav.page === 'create' && newNav.page !== 'create' && hasUnsavedFlashcards) {
+      setPendingNav(newNav);
+      setShowCreateLeaveConfirm(true);
+      return;
+    }
+
     setCurrentNav(newNav);
   };
 
@@ -201,6 +210,19 @@ function App() {
 
   const handleCancelLeave = () => {
     setShowLeaveConfirm(false);
+    setPendingNav(null);
+  };
+
+  const handleConfirmCreateLeave = () => {
+    setShowCreateLeaveConfirm(false);
+    if (pendingNav) {
+      setCurrentNav(pendingNav);
+      setPendingNav(null);
+    }
+  };
+
+  const handleCancelCreateLeave = () => {
+    setShowCreateLeaveConfirm(false);
     setPendingNav(null);
   };
 
@@ -221,6 +243,7 @@ function App() {
           <CreateFlashcard 
             currentNav={currentNav} 
             onSidebarRefresh={triggerSidebarRefresh} 
+            onUnsavedChange={setHasUnsavedFlashcards}
           />
         );
       case 'revision':
@@ -257,6 +280,18 @@ function App() {
         variant="danger"
         onConfirm={handleConfirmLeave}
         onCancel={handleCancelLeave}
+      />
+      <ConfirmModal
+        isOpen={showCreateLeaveConfirm}
+        title="Unsaved Flashcards"
+        message="You have unsaved flashcards on this page. Your progress is automatically saved to drafts and will be restored when you return.
+
+Tip: You don't need to leave this page to create a deck — you can create a new deck directly here using the '+ New Deck' button."
+        confirmLabel="Leave Page (Draft Saved)"
+        cancelLabel="Stay on Page"
+        variant="warning"
+        onConfirm={handleConfirmCreateLeave}
+        onCancel={handleCancelCreateLeave}
       />
       <Layout 
         currentNav={currentNav} 

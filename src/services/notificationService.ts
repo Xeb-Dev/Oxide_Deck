@@ -151,7 +151,7 @@ function setLastNotifiedDate(key: keyof LastNotifiedDates, dateStr: string): voi
 }
 
 // In-app toast listeners
-type ToastListener = (toast: { title: string; body: string; type?: 'info' | 'warning' | 'success' }) => void;
+type ToastListener = (toast: { title: string; body: string; type?: 'info' | 'warning' | 'success' | 'error' }) => void;
 const toastListeners: Set<ToastListener> = new Set();
 
 export function subscribeToToasts(listener: ToastListener): () => void {
@@ -161,7 +161,7 @@ export function subscribeToToasts(listener: ToastListener): () => void {
   };
 }
 
-export function emitToast(title: string, body: string, type: 'info' | 'warning' | 'success' = 'info'): void {
+export function emitToast(title: string, body: string, type: 'info' | 'warning' | 'success' | 'error' = 'info'): void {
   toastListeners.forEach(listener => listener({ title, body, type }));
 }
 
