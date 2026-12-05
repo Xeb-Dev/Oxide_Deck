@@ -9,7 +9,7 @@ import {
   scanImageForFlashcards,
   scanPdfTextForFlashcards,
   smartScanPdfForFlashcards,
-  extractDiagramFromPdfWithAI,
+  definitionSearchInPdfWithAI,
   GeneratedFlashcard,
   PdfGeneratedFlashcard,
 } from "../services/llm";
@@ -24,7 +24,7 @@ import {
 } from "../services/pdf";
 
 import { 
-  Sparkles, Globe, Camera, Plus, Play, Trash, X, Zap, Image as ImageIcon, ImagePlus, AlertTriangle, CheckCircle2, FileText
+  Sparkles, Globe, Camera, Plus, Play, Trash, X, Zap, Image as ImageIcon, ImagePlus, AlertTriangle, FileText, Search, SlidersHorizontal
 } from "lucide-react";
 
 import EmojiPicker from "../components/EmojiPicker";
@@ -156,6 +156,8 @@ export default function CreateFlashcard({ currentNav, onSidebarRefresh, onUnsave
 
   const [pdfHighlightMap, setPdfHighlightMap] = useState<Record<number, number[]>>({});
   const [pdfDiagramPrompt, setPdfDiagramPrompt] = useState("");
+  const [pdfCustomInstructions, setPdfCustomInstructions] = useState("");
+  const [pdfDefinitionSearchPrompt, setPdfDefinitionSearchPrompt] = useState("");
 
 
 
@@ -203,12 +205,13 @@ export default function CreateFlashcard({ currentNav, onSidebarRefresh, onUnsave
             if (draft.backImageUrl) { setBackImageUrl(draft.backImageUrl); hasRestoredContent = true; }
             if (draft.aiText) { setAiText(draft.aiText); hasRestoredContent = true; }
             if (draft.aiUrl) { setAiUrl(draft.aiUrl); hasRestoredContent = true; }
+            if (draft.pdfCustomInstructions) { setPdfCustomInstructions(draft.pdfCustomInstructions); }
             if (Array.isArray(draft.extractedCards) && draft.extractedCards.length > 0) {
               setExtractedCards(draft.extractedCards);
               setSelectedCardIndexes(draft.selectedCardIndexes || buildSelectedCardMap(draft.extractedCards));
               hasRestoredContent = true;
             }
-            if (draft.activeTab) {
+            if (draft.activeTab && !currentNav?.createTab) {
               setActiveTab(draft.activeTab);
             }
             if (draft.selectedDeckId) {
@@ -275,6 +278,7 @@ export default function CreateFlashcard({ currentNav, onSidebarRefresh, onUnsave
         backImageUrl,
         aiText,
         aiUrl,
+        pdfCustomInstructions,
         extractedCards,
         selectedCardIndexes,
         activeTab,
@@ -302,6 +306,7 @@ export default function CreateFlashcard({ currentNav, onSidebarRefresh, onUnsave
     backImageUrl,
     aiText,
     aiUrl,
+    pdfCustomInstructions,
     extractedCards,
     selectedCardIndexes,
     activeTab,
@@ -319,6 +324,7 @@ export default function CreateFlashcard({ currentNav, onSidebarRefresh, onUnsave
     setBackImageUrl(null);
     setAiText("");
     setAiUrl("");
+    setPdfCustomInstructions("");
     setExtractedCards([]);
     setSelectedCardIndexes({});
     setCapturedImage(null);
@@ -609,7 +615,11 @@ export default function CreateFlashcard({ currentNav, onSidebarRefresh, onUnsave
       setLoading(true);
       showStatus("AI is analyzing the loaded PDF. Please wait...", "info");
 
-      const cards = await scanPdfTextForFlashcards(buildPdfPromptText(pdfExtraction), "document");
+      const cards = await scanPdfTextForFlashcards(
+        buildPdfPromptText(pdfExtraction),
+        "document",
+        pdfCustomInstructions,
+      );
       setPdfSourceCards(cards);
       mergePdfHighlightState(cards);
       setExtractedCards(cards);
@@ -632,6 +642,7 @@ export default function CreateFlashcard({ currentNav, onSidebarRefresh, onUnsave
       const cards = await smartScanPdfForFlashcards(
         buildPdfPromptText(pdfExtraction),
         (_step, message) => showStatus(message, "info"),
+        pdfCustomInstructions,
       );
 
       if (cards.length === 0) {
@@ -659,7 +670,7 @@ export default function CreateFlashcard({ currentNav, onSidebarRefresh, onUnsave
       setLoading(true);
       showStatus("AI is analyzing the selected PDF text...", "info");
 
-      const cards = await scanPdfTextForFlashcards(selectedText, "selection");
+      const cards = await scanPdfTextForFlashcards(selectedText, "selection", pdfCustomInstructions);
       const cardsWithPage = cards.map((c) => ({ ...c, sourcePage: pageNumber }));
       const nextPdfCards = [...pdfSourceCards, ...cardsWithPage];
       setPdfSourceCards(nextPdfCards);
@@ -689,7 +700,7 @@ export default function CreateFlashcard({ currentNav, onSidebarRefresh, onUnsave
         .map((s, idx) => `[Selection ${idx + 1} from Page ${s.pageNumber}]:\n${s.text}`)
         .join("\n\n");
 
-      const cards = await scanPdfTextForFlashcards(combinedText, "selection");
+      const cards = await scanPdfTextForFlashcards(combinedText, "selection", pdfCustomInstructions);
 
       const cardsWithPage = cards.map((c) => {
         const matchedSnippet = snippets.find((s) =>
@@ -719,26 +730,35 @@ export default function CreateFlashcard({ currentNav, onSidebarRefresh, onUnsave
     }
   };
 
-  const handleExtractPdfDiagram = async () => {
-    if (!pdfFileData || !pdfExtraction || !pdfDiagramPrompt.trim()) return;
+  const handleDefinitionSearch = async () => {
+    const promptToSearch = (pdfDefinitionSearchPrompt || pdfDiagramPrompt).trim();
+    if (!pdfFileData || !pdfExtraction || !promptToSearch) return;
 
     try {
       setLoading(true);
-      showStatus("AI Vision is analyzing PDF pages to extract your requested diagram...", "info");
+      showStatus(`AI is searching PDF for definition & graphics for "${promptToSearch}"...`, "info");
 
-      const card = await extractDiagramFromPdfWithAI(pdfFileData.buffer as ArrayBuffer, pdfDiagramPrompt.trim(), pdfExtraction);
+      const card = await definitionSearchInPdfWithAI(
+        pdfFileData.buffer as ArrayBuffer,
+        promptToSearch,
+        pdfExtraction
+      );
 
       setPdfSourceCards((prev) => [...prev, card]);
+      mergePdfHighlightState([...pdfSourceCards, card]);
       setExtractedCards((prev) => {
         const next = [...prev, card];
         setSelectedCardIndexes(buildSelectedCardMap(next));
         return next;
       });
+      setPdfDefinitionSearchPrompt("");
       setPdfDiagramPrompt("");
-      showStatus(`Diagram flashcard created successfully with WebP graphic attached! Review below.`, "success");
+      const visualNotice = card.back_image_url ? " with visual image/diagram attached" : "";
+      showStatus(`Definition card "${card.front}" created successfully${visualNotice}! Review below.`, "success");
+      emitToast("Definition Extracted", `Created flashcard "${card.front}"${visualNotice}.`, "success");
     } catch (e: any) {
       console.error(e);
-      showStatus(e.message || "Failed to extract diagram from PDF. Verify Vision model config in Settings.", "error");
+      showStatus(e.message || "Failed to extract definition from PDF. Verify model config in Settings.", "error");
     } finally {
       setLoading(false);
     }
@@ -1066,7 +1086,7 @@ export default function CreateFlashcard({ currentNav, onSidebarRefresh, onUnsave
 
       <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
 
-        <div className="page-emoji">âœ¨</div>
+        <div className="page-emoji">✨</div>
 
         <h1 className="page-title">Create Flashcards</h1>
 
@@ -1495,59 +1515,100 @@ export default function CreateFlashcard({ currentNav, onSidebarRefresh, onUnsave
             <div
               style={{
                 display: "flex",
-                flexWrap: "wrap",
-                gap: "12px",
-                alignItems: "center",
-                justifyContent: "space-between",
+                flexDirection: "column",
+                gap: "14px",
                 padding: "16px",
                 border: "1px solid var(--border-color)",
                 borderRadius: "10px",
                 backgroundColor: "var(--bg-secondary)",
               }}
             >
-              <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
-                <span style={{ fontWeight: 700 }}>Load a PDF and extract highlighted terms</span>
-                <span style={{ fontSize: "0.82rem", color: "var(--text-secondary)" }}>
-                  Whole-document scans replace the current review list. Selection scans append into it.
-                </span>
+              <div
+                style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  gap: "12px",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                }}
+              >
+                <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
+                  <span style={{ fontWeight: 700 }}>Load a PDF and extract definitions</span>
+                  <span style={{ fontSize: "0.82rem", color: "var(--text-secondary)" }}>
+                    Whole-document scans replace the current review list. Selection scans append into it.
+                  </span>
+                </div>
+
+                <div style={{ display: "flex", flexWrap: "wrap", gap: "10px" }}>
+                  <label className="notion-btn secondary" style={{ cursor: "pointer" }}>
+                    <Plus size={14} /> Choose PDF
+                    <input
+                      type="file"
+                      accept=".pdf,application/pdf"
+                      onChange={handlePdfUpload}
+                      style={{ display: "none" }}
+                    />
+                  </label>
+
+                  <button
+                    className="notion-btn"
+                    type="button"
+                    onClick={handleScanPdfDocument}
+                    disabled={loading || !pdfExtraction || !pdfExtraction.hasSelectableText}
+                  >
+                    <Sparkles size={16} /> Extract Definitions From PDF
+                  </button>
+
+                  <button
+                    className="notion-btn"
+                    type="button"
+                    onClick={handleSmartScanPdf}
+                    disabled={loading || !pdfExtraction || !pdfExtraction.hasSelectableText}
+                    style={{
+                      background: "linear-gradient(135deg, #6366f1, #8b5cf6)",
+                      color: "#fff",
+                    }}
+                  >
+                    <Zap size={16} /> Smart Scan (2-Step AI)
+                  </button>
+                </div>
               </div>
 
-              <div style={{ display: "flex", flexWrap: "wrap", gap: "10px" }}>
-                <label className="notion-btn secondary" style={{ cursor: "pointer" }}>
-                  <Plus size={14} /> Choose PDF
-                  <input
-                    type="file"
-                    accept=".pdf,application/pdf"
-                    onChange={handlePdfUpload}
-                    style={{ display: "none" }}
-                  />
-                </label>
-
-                <button
-                  className="notion-btn"
-                  type="button"
-                  onClick={handleScanPdfDocument}
-                  disabled={loading || !pdfExtraction || !pdfExtraction.hasSelectableText}
-                >
-                  <Sparkles size={16} /> Extract Definitions From PDF
-                </button>
-
-                <button
-                  className="notion-btn"
-                  type="button"
-                  onClick={handleSmartScanPdf}
-                  disabled={loading || !pdfExtraction || !pdfExtraction.hasSelectableText}
+              {/* Custom Instructions for Definition Extraction */}
+              <div
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: "6px",
+                  paddingTop: "12px",
+                  borderTop: "1px dashed var(--border-color)",
+                }}
+              >
+                <label
                   style={{
-                    background: "linear-gradient(135deg, #6366f1, #8b5cf6)",
-                    color: "#fff",
+                    display: "flex",
+                    alignItems: "center",
+                    gap: "6px",
+                    fontSize: "0.82rem",
+                    fontWeight: 600,
+                    color: "var(--text-secondary)",
                   }}
                 >
-                  <Zap size={16} /> Smart Scan (2-Step AI)
-                </button>
+                  <SlidersHorizontal size={14} color="var(--accent-color)" />
+                  Custom Extraction Instructions (Optional):
+                </label>
+                <input
+                  type="text"
+                  className="notion-input"
+                  value={pdfCustomInstructions}
+                  onChange={(e) => setPdfCustomInstructions(e.target.value)}
+                  placeholder="e.g. Focus on equations and units / Simplify definitions for beginners / Extract only chapter 2 concepts..."
+                  style={{ fontSize: "0.85rem" }}
+                />
               </div>
             </div>
 
-            {/* AI Diagram Extraction Prompt */}
+            {/* Definition Search (Term, Concept, Question, or Diagram) */}
             {pdfFileData && (
               <div
                 style={{
@@ -1562,23 +1623,26 @@ export default function CreateFlashcard({ currentNav, onSidebarRefresh, onUnsave
                 }}
               >
                 <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-                  <ImageIcon size={18} color="var(--accent-color)" />
-                  <span style={{ fontWeight: 700, fontSize: "0.95rem" }}>Find Specific Diagram in PDF</span>
+                  <Search size={18} color="var(--accent-color)" />
+                  <span style={{ fontWeight: 700, fontSize: "0.95rem" }}>Definition Search</span>
                 </div>
                 <p style={{ margin: 0, fontSize: "0.82rem", color: "var(--text-muted)" }}>
-                  Prompt the AI to scan PDF page graphics for specific diagrams (e.g. <i>"Find the heart anatomy diagram on page 2"</i> or <i>"Find the photosynthesis process diagram"</i>).
+                  Type any prompt (e.g. a term, question, concept, or diagram to find). AI locates it in the PDF and generates the concept name and definition or image.
                 </p>
                 <div style={{ display: "flex", gap: "10px" }}>
                   <input
                     type="text"
                     className="notion-input"
-                    value={pdfDiagramPrompt}
-                    onChange={(e) => setPdfDiagramPrompt(e.target.value)}
-                    placeholder="e.g. Find the carbon cycle diagram and explain its stages..."
+                    value={pdfDefinitionSearchPrompt || pdfDiagramPrompt}
+                    onChange={(e) => {
+                      setPdfDefinitionSearchPrompt(e.target.value);
+                      setPdfDiagramPrompt(e.target.value);
+                    }}
+                    placeholder="e.g. What is Hooke's Law? / Explain momentum formula / Find the carbon cycle diagram..."
                     onKeyDown={(e) => {
-                      if (e.key === "Enter" && pdfDiagramPrompt.trim() && !loading) {
+                      if (e.key === "Enter" && (pdfDefinitionSearchPrompt || pdfDiagramPrompt).trim() && !loading) {
                         e.preventDefault();
-                        handleExtractPdfDiagram();
+                        handleDefinitionSearch();
                       }
                     }}
                     style={{ flex: 1 }}
@@ -1586,11 +1650,11 @@ export default function CreateFlashcard({ currentNav, onSidebarRefresh, onUnsave
                   <button
                     type="button"
                     className="notion-btn"
-                    onClick={handleExtractPdfDiagram}
-                    disabled={loading || !pdfDiagramPrompt.trim()}
+                    onClick={handleDefinitionSearch}
+                    disabled={loading || !(pdfDefinitionSearchPrompt || pdfDiagramPrompt).trim()}
                     style={{ display: "flex", alignItems: "center", gap: "6px", whiteSpace: "nowrap" }}
                   >
-                    <Sparkles size={15} /> Extract Diagram Flashcard
+                    <Sparkles size={15} /> Search & Extract
                   </button>
                 </div>
               </div>
@@ -1599,6 +1663,7 @@ export default function CreateFlashcard({ currentNav, onSidebarRefresh, onUnsave
             <PdfViewer
               fileData={pdfFileData}
               fileName={pdfFileName}
+              pdfPages={pdfExtraction?.pages}
               highlightMap={pdfHighlightMap}
               highlightTerms={pdfSourceCards.map((card) => card.sourceTerm)}
               busy={loading}

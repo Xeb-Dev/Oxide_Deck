@@ -18,7 +18,7 @@ import FlashcardImage from "../components/FlashcardImage";
 
 interface RevisionProps {
   currentNav: {
-    page: 'dashboard' | 'folders' | 'create' | 'revision' | 'settings' | 'tests' | 'scores' | 'mock';
+    page: 'dashboard' | 'folders' | 'create' | 'revision' | 'settings' | 'tests' | 'scores' | 'mock' | 'memorize';
     deckId?: string;
     revisionMode?: 'flashcard' | 'quiz' | 'teach';
   };

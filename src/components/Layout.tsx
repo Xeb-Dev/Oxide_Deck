@@ -12,7 +12,8 @@ import {
   FileText,
   TrendingUp,
   Target,
-  Search
+  Search,
+  Brain
 } from "lucide-react";
 import GlobalSearchModal from "./GlobalSearchModal";
 import { getFolders, getDecks, getSubjects, Folder, Deck, Subject, updateFolderSubject, updateDeckFolder, moveFlashcardToDeck } from "../services/db";
@@ -22,13 +23,21 @@ import SidebarFolderItem from "./SidebarFolderItem";
 
 interface LayoutProps {
   currentNav: {
-    page: 'dashboard' | 'folders' | 'create' | 'revision' | 'settings' | 'tests' | 'scores' | 'mock';
+    page: 'dashboard' | 'folders' | 'create' | 'revision' | 'settings' | 'tests' | 'scores' | 'mock' | 'memorize';
     deckId?: string;
     folderId?: string;
     subjectId?: string;
     revisionMode?: 'flashcard' | 'quiz' | 'teach';
+    memorizeMode?: 'texts' | 'keywords' | 'translations';
+    quickText?: string;
     openModal?: 'subject' | 'folder' | 'deck';
     createTab?: 'manual' | 'ai-text' | 'ai-url' | 'ai-camera' | 'ai-pdf';
+    returnNav?: {
+      page: 'dashboard' | 'folders' | 'create' | 'revision' | 'settings' | 'tests' | 'scores' | 'mock' | 'memorize';
+      deckId?: string;
+      folderId?: string;
+      subjectId?: string;
+    };
   };
   setCurrentNav: (nav: any) => void;
   children: React.ReactNode;
@@ -250,6 +259,13 @@ export default function Layout({ currentNav, setCurrentNav, children, refreshTri
             >
               <Plus size={16} />
               <span>Create Flashcards</span>
+            </div>
+            <div 
+              className={`sidebar-item ${currentNav.page === 'memorize' ? 'active' : ''}`}
+              onClick={() => handleNav({ page: 'memorize' })}
+            >
+              <Brain size={16} />
+              <span>Memorise</span>
             </div>
             <div 
               className={`sidebar-item ${currentNav.page === 'tests' ? 'active' : ''}`}

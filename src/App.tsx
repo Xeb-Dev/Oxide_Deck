@@ -8,6 +8,7 @@ import SettingsPage from "./pages/Settings";
 import TestPage from "./pages/Test";
 import ScoresPage from "./pages/Scores";
 import MockExamPage from "./pages/MockExam";
+import MemorizePage from "./pages/Memorize";
 import { loadWebDavConfig, getSyncIntervalSeconds } from "./services/webdavService";
 import {
   performOptimizedPeriodicSync,
@@ -16,13 +17,21 @@ import {
 import "./App.css";
 
 interface NavigationState {
-  page: 'dashboard' | 'folders' | 'create' | 'revision' | 'settings' | 'tests' | 'scores' | 'mock';
+  page: 'dashboard' | 'folders' | 'create' | 'revision' | 'settings' | 'tests' | 'scores' | 'mock' | 'memorize';
   deckId?: string;
   folderId?: string;
   subjectId?: string;
   revisionMode?: 'flashcard' | 'quiz' | 'teach';
+  memorizeMode?: 'texts' | 'keywords' | 'translations';
+  quickText?: string;
   openModal?: 'subject' | 'folder' | 'deck';
   createTab?: 'manual' | 'ai-text' | 'ai-url' | 'ai-camera' | 'ai-pdf';
+  returnNav?: {
+    page: 'dashboard' | 'folders' | 'create' | 'revision' | 'settings' | 'tests' | 'scores' | 'mock' | 'memorize';
+    deckId?: string;
+    folderId?: string;
+    subjectId?: string;
+  };
 }
 
 import ToastBanner from "./components/ToastBanner";
@@ -258,6 +267,8 @@ function App() {
             onExamActiveChange={setIsMockExamActive}
           />
         );
+      case 'memorize':
+        return <MemorizePage currentNav={currentNav} setCurrentNav={handleNavChange} />;
       case 'scores':
         return <ScoresPage setCurrentNav={handleNavChange} />;
       case 'settings':

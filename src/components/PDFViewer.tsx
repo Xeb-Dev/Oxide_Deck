@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Document, Page } from "react-pdf";
-import { Plus, Layers, Sparkles, X } from "lucide-react";
+import { Plus, Layers, Sparkles, X, Search, ChevronUp, ChevronDown } from "lucide-react";
 
 import "react-pdf/dist/Page/AnnotationLayer.css";
 import "react-pdf/dist/Page/TextLayer.css";
@@ -14,6 +14,7 @@ export interface PdfSnippet {
 export interface PdfViewerProps {
   fileData: Uint8Array | null;
   fileName?: string;
+  pdfPages?: { pageNumber: number; text: string }[];
   highlightMap?: Record<number, number[]>;
   highlightTerms?: string[];
   busy?: boolean;
@@ -33,6 +34,7 @@ function escapeHtml(value: string): string {
 export function PdfViewer({
   fileData,
   fileName = "",
+  pdfPages,
   highlightMap = {},
   highlightTerms = [],
   busy = false,
@@ -45,6 +47,7 @@ export function PdfViewer({
   const [selectedText, setSelectedText] = useState("");
   const [batchSnippets, setBatchSnippets] = useState<PdfSnippet[]>([]);
   const [floatingPos, setFloatingPos] = useState<{ top: number; left: number } | null>(null);
+  const [searchQuery, setSearchQuery] = useState("");
   const containerRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -52,6 +55,7 @@ export function PdfViewer({
     setSelectedText("");
     setBatchSnippets([]);
     setFloatingPos(null);
+    setSearchQuery("");
   }, [fileData, fileName]);
 
   const pdfFile = useMemo(() => {
@@ -59,6 +63,58 @@ export function PdfViewer({
     // Copy the data so pdfjs worker transfer doesn't detach the original
     return { data: fileData.slice() };
   }, [fileData]);
+
+  // Compute all matching pages and counts for the current search query
+  const pageMatches = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q || q.length < 2 || !pdfPages) return [];
+    const list: { pageNumber: number; occurrences: number }[] = [];
+    for (const p of pdfPages) {
+      const textLower = p.text.toLowerCase();
+      let count = 0;
+      let pos = textLower.indexOf(q);
+      while (pos !== -1) {
+        count++;
+        pos = textLower.indexOf(q, pos + q.length);
+      }
+      if (count > 0) {
+        list.push({ pageNumber: p.pageNumber, occurrences: count });
+      }
+    }
+    return list;
+  }, [searchQuery, pdfPages]);
+
+  const totalMatchCount = useMemo(() => {
+    return pageMatches.reduce((acc, m) => acc + m.occurrences, 0);
+  }, [pageMatches]);
+
+  const handleNextMatch = () => {
+    if (pageMatches.length === 0) return;
+    const currentIndex = pageMatches.findIndex((m) => m.pageNumber === pageNumber);
+    if (currentIndex === -1 || currentIndex >= pageMatches.length - 1) {
+      setPageNumber(pageMatches[0].pageNumber);
+    } else {
+      setPageNumber(pageMatches[currentIndex + 1].pageNumber);
+    }
+  };
+
+  const handlePrevMatch = () => {
+    if (pageMatches.length === 0) return;
+    const currentIndex = pageMatches.findIndex((m) => m.pageNumber === pageNumber);
+    if (currentIndex <= 0) {
+      setPageNumber(pageMatches[pageMatches.length - 1].pageNumber);
+    } else {
+      setPageNumber(pageMatches[currentIndex - 1].pageNumber);
+    }
+  };
+
+  useEffect(() => {
+    if (searchQuery.trim().length >= 2 && pageMatches.length > 0) {
+      if (!pageMatches.some((m) => m.pageNumber === pageNumber)) {
+        setPageNumber(pageMatches[0].pageNumber);
+      }
+    }
+  }, [searchQuery, pageMatches]);
 
   useEffect(() => {
     const updateSelection = () => {
@@ -159,20 +215,42 @@ export function PdfViewer({
   }, [batchSnippets, pageNumber]);
 
 
-  const renderHighlightedText = useCallback(({ str, itemIndex }: { str: string; itemIndex: number }) => {
-    const safeText = escapeHtml(str);
-    const cleanStr = str.trim().toLowerCase();
+  const renderHighlightedText = useCallback(
+    ({ str, itemIndex }: { str: string; itemIndex: number }) => {
+      const cleanStr = str.trim().toLowerCase();
+      const q = searchQuery.trim();
 
-    if (highlightedIndexes.has(itemIndex)) {
-      return `<mark class="pdf-viewer-highlight">${safeText}</mark>`;
-    }
+      const applySearchHighlight = (text: string) => {
+        if (!q || q.length < 2) return escapeHtml(text);
+        const escapedQuery = q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const regex = new RegExp(`(${escapedQuery})`, "gi");
+        const parts = text.split(regex);
+        return parts
+          .map((part) => {
+            if (part.toLowerCase() === q.toLowerCase()) {
+              return `<mark class="pdf-viewer-search-match">${escapeHtml(part)}</mark>`;
+            }
+            return escapeHtml(part);
+          })
+          .join("");
+      };
 
-    if (cleanStr.length > 0 && pageBatchTerms.some((term) => term.includes(cleanStr))) {
-      return `<mark class="pdf-viewer-batch-highlight">${safeText}</mark>`;
-    }
+      if (highlightedIndexes.has(itemIndex)) {
+        return `<mark class="pdf-viewer-highlight">${applySearchHighlight(str)}</mark>`;
+      }
 
-    return safeText;
-  }, [highlightedIndexes, pageBatchTerms]);
+      if (cleanStr.length > 0 && pageBatchTerms.some((term) => term.includes(cleanStr))) {
+        return `<mark class="pdf-viewer-batch-highlight">${applySearchHighlight(str)}</mark>`;
+      }
+
+      if (q && q.length >= 2 && str.toLowerCase().includes(q.toLowerCase())) {
+        return applySearchHighlight(str);
+      }
+
+      return escapeHtml(str);
+    },
+    [highlightedIndexes, pageBatchTerms, searchQuery],
+  );
 
   const handleExtractSelection = async () => {
     if (!selectedText || !onExtractSelection) {
@@ -269,6 +347,14 @@ export function PdfViewer({
             margin: 0 !important;
             box-shadow: 0 0 0 1px rgba(99, 102, 241, 0.5);
           }
+          .pdf-viewer-search-match {
+            background-color: #f59e0b !important;
+            color: #000 !important;
+            border-radius: 3px;
+            padding: 0 2px !important;
+            font-weight: 700;
+            box-shadow: 0 0 0 2px #d97706;
+          }
         `}
       </style>
 
@@ -353,6 +439,88 @@ export function PdfViewer({
 
         {fileData && (
           <>
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: "6px",
+                backgroundColor: "var(--bg-secondary)",
+                borderRadius: "8px",
+                padding: "4px 10px",
+                border: "1px solid var(--border-color)",
+                maxWidth: "320px",
+              }}
+            >
+              <Search size={14} style={{ color: "var(--accent-color)", flexShrink: 0 }} />
+              <input
+                type="text"
+                placeholder="Search in PDF..."
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    if (e.shiftKey) handlePrevMatch();
+                    else handleNextMatch();
+                  } else if (e.key === "Escape") {
+                    setSearchQuery("");
+                  }
+                }}
+                style={{
+                  background: "none",
+                  border: "none",
+                  outline: "none",
+                  color: "var(--text-primary)",
+                  fontSize: "0.82rem",
+                  width: "130px",
+                }}
+              />
+              {searchQuery && (
+                <>
+                  <span
+                    style={{
+                      fontSize: "0.72rem",
+                      color: totalMatchCount > 0 ? "var(--text-secondary)" : "var(--danger-color)",
+                      whiteSpace: "nowrap",
+                      fontWeight: 600,
+                    }}
+                  >
+                    {totalMatchCount > 0
+                      ? `${(pageMatches.findIndex((m) => m.pageNumber === pageNumber) + 1 || 1)}/${pageMatches.length} pgs (${totalMatchCount})`
+                      : "0 matches"}
+                  </span>
+                  <button
+                    type="button"
+                    className="theme-toggle-btn"
+                    style={{ padding: "2px" }}
+                    disabled={pageMatches.length <= 1}
+                    onClick={handlePrevMatch}
+                    title="Previous match page (Shift+Enter)"
+                  >
+                    <ChevronUp size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    className="theme-toggle-btn"
+                    style={{ padding: "2px" }}
+                    disabled={pageMatches.length <= 1}
+                    onClick={handleNextMatch}
+                    title="Next match page (Enter)"
+                  >
+                    <ChevronDown size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    className="theme-toggle-btn"
+                    style={{ padding: "2px" }}
+                    onClick={() => setSearchQuery("")}
+                    title="Clear search (Esc)"
+                  >
+                    <X size={13} />
+                  </button>
+                </>
+              )}
+            </div>
+
             <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: "8px" }}>
               <button
                 className="notion-btn secondary"

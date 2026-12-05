@@ -4,7 +4,7 @@ import { syncNativeWidget } from "../widgetService";
 
 export async function addRevisionHistory(
   flashcardId: string | null,
-  type: 'flashcard' | 'quiz' | 'mock' | 'teach',
+  type: 'flashcard' | 'quiz' | 'mock' | 'teach' | 'memorize',
   score: number,
   rating: number | null = null
 ): Promise<void> {
@@ -44,7 +44,7 @@ export async function getStats(): Promise<Stats> {
   );
   const dueCardsCount = dueRes[0]?.count || 0;
 
-  // 3. Single aggregate query for all daily breakdown (day, total_count, avg_score, flashcards, quizzes, teaches)
+  // 3. Single aggregate query for all daily breakdown (day, total_count, avg_score, flashcards, quizzes, teaches, memorizes)
   const dailyRows = await db.select<{
     day: string;
     total_count: number;
@@ -52,6 +52,7 @@ export async function getStats(): Promise<Stats> {
     flashcards: number;
     quizzes: number;
     teaches: number;
+    memorizes: number;
   }[]>(
     `SELECT 
       date(reviewed_at, 'localtime') as day,
@@ -59,7 +60,8 @@ export async function getStats(): Promise<Stats> {
       AVG(score) as avg_score,
       COUNT(CASE WHEN type = 'flashcard' OR type IS NULL THEN 1 END) as flashcards,
       COUNT(CASE WHEN type = 'quiz' OR type = 'mock' THEN 1 END) as quizzes,
-      COUNT(CASE WHEN type = 'teach' THEN 1 END) as teaches
+      COUNT(CASE WHEN type = 'teach' THEN 1 END) as teaches,
+      COUNT(CASE WHEN type = 'memorize' THEN 1 END) as memorizes
      FROM revision_history 
      GROUP BY date(reviewed_at, 'localtime')`
   );
@@ -70,6 +72,7 @@ export async function getStats(): Promise<Stats> {
     flashcards: number;
     quizzes: number;
     teaches: number;
+    memorizes: number;
   }>();
 
   dailyRows.forEach((r) => {
@@ -79,6 +82,7 @@ export async function getStats(): Promise<Stats> {
       flashcards: r.flashcards || 0,
       quizzes: r.quizzes || 0,
       teaches: r.teaches || 0,
+      memorizes: r.memorizes || 0,
     });
   });
 
@@ -108,6 +112,7 @@ export async function getStats(): Promise<Stats> {
   let streakMinCards = 1;
   let streakAllowQuizzes = true;
   let streakAllowTeachMode = true;
+  let streakAllowMemorize = true;
 
   try {
     const raw = localStorage.getItem("oxide_deck_notification_settings");
@@ -119,6 +124,7 @@ export async function getStats(): Promise<Stats> {
       }
       if (typeof parsed.streakAllowQuizzes === 'boolean') streakAllowQuizzes = parsed.streakAllowQuizzes;
       if (typeof parsed.streakAllowTeachMode === 'boolean') streakAllowTeachMode = parsed.streakAllowTeachMode;
+      if (typeof parsed.streakAllowMemorize === 'boolean') streakAllowMemorize = parsed.streakAllowMemorize;
     }
   } catch {
     // fallback defaults
@@ -152,14 +158,16 @@ export async function getStats(): Promise<Stats> {
     const fc = dayActs?.flashcards || 0;
     const qz = dayActs?.quizzes || 0;
     const tc = dayActs?.teaches || 0;
+    const mem = dayActs?.memorizes || 0;
     const totalCount = dayActs?.total_count || 0;
 
     const hasMetQuiz = streakAllowQuizzes && qz > 0;
     const hasMetTeach = streakAllowTeachMode && tc > 0;
+    const hasMetMemorize = streakAllowMemorize && mem > 0;
 
     const isCompleted = isToday 
-      ? (fc >= streakMinCards || hasMetQuiz || hasMetTeach)
-      : (fc > 0 || hasMetQuiz || hasMetTeach);
+      ? (fc >= streakMinCards || hasMetQuiz || hasMetTeach || hasMetMemorize)
+      : (fc > 0 || hasMetQuiz || hasMetTeach || hasMetMemorize);
 
     currentWeekMatrix.push({
       dayKey,
@@ -192,15 +200,17 @@ export async function getStats(): Promise<Stats> {
     const flashcardCount = dayActs?.flashcards || 0;
     const quizCount = dayActs?.quizzes || 0;
     const teachCount = dayActs?.teaches || 0;
+    const memorizeCount = dayActs?.memorizes || 0;
 
     const hasMetQuiz = streakAllowQuizzes && quizCount > 0;
     const hasMetTeach = streakAllowTeachMode && teachCount > 0;
+    const hasMetMemorize = streakAllowMemorize && memorizeCount > 0;
 
     if (checkDayOffset === 0) {
       const hasMetCards = flashcardCount >= streakMinCards;
-      const isCompletedToday = hasMetCards || hasMetQuiz || hasMetTeach;
+      const isCompletedToday = hasMetCards || hasMetQuiz || hasMetTeach || hasMetMemorize;
 
-      streakProgressToday = flashcardCount + (hasMetQuiz || hasMetTeach ? streakMinCards : 0);
+      streakProgressToday = flashcardCount + (hasMetQuiz || hasMetTeach || hasMetMemorize ? streakMinCards : 0);
       streakConditionMetToday = isCompletedToday;
 
       if (isCompletedToday) {
@@ -208,7 +218,7 @@ export async function getStats(): Promise<Stats> {
       }
       checkDayOffset++;
     } else {
-      const isCompletedPast = (flashcardCount > 0) || hasMetQuiz || hasMetTeach;
+      const isCompletedPast = (flashcardCount > 0) || hasMetQuiz || hasMetTeach || hasMetMemorize;
 
       if (isCompletedPast) {
         streakDays++;

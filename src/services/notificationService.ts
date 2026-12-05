@@ -19,6 +19,7 @@ export interface NotificationSettings {
   streakMinCards: number; // e.g. 1 (casual), 5 (balanced), 15 (serious), or custom number
   streakAllowQuizzes: boolean; // default true
   streakAllowTeachMode: boolean; // default true
+  streakAllowMemorize: boolean; // default true
   dueCardsThresholdEnabled: boolean;
   dueCardsThresholdCount: number; // e.g. 10
   streakSaverEnabled: boolean;
@@ -78,6 +79,7 @@ export const DEFAULT_NOTIFICATION_SETTINGS: NotificationSettings = {
   streakMinCards: 1,
   streakAllowQuizzes: true,
   streakAllowTeachMode: true,
+  streakAllowMemorize: true,
   dueCardsThresholdEnabled: true,
   dueCardsThresholdCount: 10,
   streakSaverEnabled: true,

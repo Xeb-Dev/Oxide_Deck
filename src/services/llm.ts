@@ -370,14 +370,22 @@ Keep definitions concise but comprehensive.`;
 /**
  * AI scans PDF-derived text and returns flashcards plus exact source terms to highlight.
  */
+/**
+ * AI scans PDF-derived text and returns flashcards plus exact source terms to highlight.
+ */
 export async function scanPdfTextForFlashcards(
   text: string,
   sourceMode: 'document' | 'selection' = 'document',
+  customInstructions?: string,
 ): Promise<PdfGeneratedFlashcard[]> {
   const scopeInstruction =
     sourceMode === 'selection'
       ? "The text comes from a user-selected PDF excerpt. Only extract definitions found inside that excerpt."
       : "The text comes from a full PDF document. Extract the most useful definitions from the document.";
+
+  const customInstructionSnippet = customInstructions?.trim()
+    ? `\n\nUSER CUSTOM INSTRUCTIONS:\n${customInstructions.trim()}\nStrictly follow these custom user instructions when deciding which terms to extract and how to explain or format them.`
+    : "";
 
   const systemPrompt = `You are an expert educational AI. Analyze the PDF text provided and extract key terms, concepts, or formulas with their definitions or explanations.
 Output ONLY a JSON array of objects. Do not include any conversational text or markdown code blocks.
@@ -394,9 +402,9 @@ Rules:
 - "sourceTerm" must be copied exactly from the provided source text and should match the visible term text to highlight.
 - Return only terms that actually appear in the source text.
 - Keep definitions concise but comprehensive.
-- ${scopeInstruction}`;
+- ${scopeInstruction}${customInstructionSnippet}`;
 
-  const prompt = `Please extract terms and definitions from the following PDF text:\n\n${text}`;
+  const prompt = `Please extract terms and definitions from the following PDF text:${customInstructions?.trim() ? `\n(Guidance: ${customInstructions.trim()})` : ""}\n\n${text}`;
   const responseText = await callLLM('scan', prompt, systemPrompt);
   const parsed = parseJsonArrayResponse<PdfGeneratedFlashcard>(
     responseText,
@@ -415,16 +423,20 @@ Rules:
  * Step 1: AI identifies which terms in the PDF text have definitions worth extracting.
  * Returns a plain string array of term names.
  */
-async function identifyDefinableTerms(text: string): Promise<string[]> {
+async function identifyDefinableTerms(text: string, customInstructions?: string): Promise<string[]> {
+  const customInstructionSnippet = customInstructions?.trim()
+    ? `\n- Follow user instructions: ${customInstructions.trim()}`
+    : "";
+
   const systemPrompt = `You are an expert educational AI. Your ONLY task is to read the provided text and identify every term, concept, or formula that has a clear definition or explanation in the text.
 Output ONLY a JSON array of strings. Do not include any conversational text or markdown code blocks.
 Example output: ["Photosynthesis", "Mitosis", "Ohm's Law"]
 Rules:
 - Only include terms that are actually defined or explained in the text.
 - Do not include general topics or section headings unless they are defined.
-- Keep the term names concise — use the exact phrasing from the text.`;
+- Keep the term names concise — use the exact phrasing from the text.${customInstructionSnippet}`;
 
-  const prompt = `Identify all terms that have definitions in the following text:\n\n${text}`;
+  const prompt = `Identify all terms that have definitions in the following text:${customInstructions?.trim() ? `\n(User Guidance: ${customInstructions.trim()})` : ""}\n\n${text}`;
   const responseText = await callLLM('scan', prompt, systemPrompt);
   return parseJsonArrayResponse<string>(
     responseText,
@@ -438,8 +450,13 @@ Rules:
 async function extractDefinitionsForTerms(
   text: string,
   terms: string[],
+  customInstructions?: string,
 ): Promise<PdfGeneratedFlashcard[]> {
   const termsListStr = terms.map((t, i) => `${i + 1}. ${t}`).join("\n");
+
+  const customInstructionSnippet = customInstructions?.trim()
+    ? `\n- USER CUSTOM INSTRUCTIONS: ${customInstructions.trim()}\nFollow these instructions for formatting, style, or emphasis in the definitions.`
+    : "";
 
   const systemPrompt = `You are an expert educational AI. You are given a PDF document and a numbered list of terms that have been identified as having definitions in the document.
 For each term, find its definition or explanation in the text and create a flashcard.
@@ -457,9 +474,9 @@ Rules:
 - Create one flashcard per term from the list.
 - "sourceTerm" must be copied exactly from the provided source text.
 - Keep definitions concise but comprehensive.
-- If you cannot find a definition for a term, skip it.`;
+- If you cannot find a definition for a term, skip it.${customInstructionSnippet}`;
 
-  const prompt = `Here are the terms to extract definitions for:\n${termsListStr}\n\nSource PDF text:\n\n${text}`;
+  const prompt = `Here are the terms to extract definitions for:\n${termsListStr}\n\nSource PDF text:${customInstructions?.trim() ? `\n(Guidance: ${customInstructions.trim()})` : ""}\n\n${text}`;
   const responseText = await callLLM('scan', prompt, systemPrompt);
   const parsed = parseJsonArrayResponse<PdfGeneratedFlashcard>(
     responseText,
@@ -478,22 +495,50 @@ Rules:
  * AI scans PDF pages with vision to locate a specific diagram requested by user prompt,
  * extracts flashcard text, and returns the diagram image URL attached to the card.
  */
-export async function extractDiagramFromPdfWithAI(
+/**
+ * AI scans PDF pages to locate a definition, concept, or diagram requested by user prompt,
+ * extracts flashcard name and comprehensive definition/explanation, and attaches any relevant diagram/graphic image.
+ */
+export async function definitionSearchInPdfWithAI(
   pdfArrayBuffer: ArrayBuffer | ArrayBufferLike | Uint8Array,
-  diagramPrompt: string,
+  searchPrompt: string,
   pdfExtraction: { pageCount: number; pages: { pageNumber: number; text: string }[] }
-): Promise<PdfGeneratedFlashcard & { front_image_url?: string }> {
+): Promise<PdfGeneratedFlashcard & { front_image_url?: string; back_image_url?: string }> {
   const { renderPdfPageToImage } = await import("./pdf");
   const { cropWebPImage } = await import("../utils/image");
 
-  // Step 1: Find target page matching prompt keywords or default to page 1
+  // Step 1: Find best matching target page matching prompt keywords or explicit page
   let targetPageNumber = 1;
-  const promptLower = diagramPrompt.toLowerCase();
+  const promptLower = searchPrompt.toLowerCase();
   
-  for (const p of pdfExtraction.pages) {
-    if (promptLower.split(/\s+/).some((kw) => kw.length > 3 && p.text.toLowerCase().includes(kw))) {
-      targetPageNumber = p.pageNumber;
-      break;
+  // Check if user specifically requested a page (e.g. "page 4" or "p. 12")
+  const pageMatch = searchPrompt.match(/(?:page|p\.?)\s*(\d+)/i);
+  const explicitPage = pageMatch ? parseInt(pageMatch[1], 10) : null;
+  if (explicitPage && explicitPage >= 1 && explicitPage <= pdfExtraction.pageCount) {
+    targetPageNumber = explicitPage;
+  } else {
+    const stopWords = new Set(["what", "is", "the", "find", "definition", "of", "and", "in", "a", "an", "for", "diagram", "explain", "describe", "show", "me", "to", "how", "does"]);
+    const queryWords = promptLower.match(/\b[a-z0-9_-]{2,}\b/g) || [];
+    const importantKeywords = queryWords.filter((w) => !stopWords.has(w));
+
+    let bestPage = 1;
+    let bestScore = -1;
+    for (const p of pdfExtraction.pages) {
+      const lower = p.text.toLowerCase();
+      let score = 0;
+      for (const kw of importantKeywords) {
+        if (lower.includes(kw)) {
+          const occurrences = lower.split(kw).length - 1;
+          score += occurrences * (kw.length > 4 ? 3 : 1);
+        }
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        bestPage = p.pageNumber;
+      }
+    }
+    if (bestScore > 0) {
+      targetPageNumber = bestPage;
     }
   }
 
@@ -501,25 +546,29 @@ export async function extractDiagramFromPdfWithAI(
   const pageImageWebP = await renderPdfPageToImage(pdfArrayBuffer, targetPageNumber, 2.0);
   const base64Data = pageImageWebP.replace(/^data:image\/[a-z]+;base64,/, "");
 
-  const systemPrompt = `You are an expert AI for locating and cropping educational diagrams from PDF pages.
-Look at the attached PDF page image and locate the actual picture/diagram requested: "${diagramPrompt}".
+  const systemPrompt = `You are an expert educational AI assistant that extracts precise definitions, concepts, formulas, or diagrams from a PDF page based on a user's prompt.
+User search prompt: "${searchPrompt}".
+
+Analyze the attached PDF page image and the page text context:
+1. Identify the specific term, concept, formula, or question matching the user's prompt for the "front" of the flashcard.
+2. Provide a clear, accurate, and comprehensive definition, explanation, or answer for the "back" of the flashcard.
+3. If the user asked for a diagram/picture/graphic OR if there is an illustrative diagram, graph, chart, anatomy figure, or visual schema on this page that clearly illustrates the concept:
+   - Provide "box_2d": [ymin, xmin, ymax, xmax] with normalized 0..1000 integer bounding box coordinates around ONLY the graphic/diagram.
+   - If no relevant diagram/graphic exists or the concept is purely textual, set "box_2d": null.
 
 Output ONLY a single valid JSON object. Do not include markdown code blocks or text outside JSON.
 Format:
 {
-  "front": "Concise concept name or question about the diagram (e.g. Photosynthesis Process Diagram)",
-  "back": "Detailed step-by-step breakdown or explanation of the diagram components shown in the image",
-  "tags": "diagram, pdf, visual",
-  "sourceTerm": "Diagram Name",
+  "front": "Term / Question / Concept Name",
+  "back": "Detailed definition, explanation, formula, or breakdown",
+  "tags": "definition, pdf",
+  "sourceTerm": "The exact term from the source text to highlight",
   "sourcePage": ${targetPageNumber},
   "box_2d": [ymin, xmin, ymax, xmax]
-}
+}`;
 
-Rules for "box_2d":
-- Provide normalized 0..1000 integer bounding box coordinates [ymin, xmin, ymax, xmax] around ONLY the actual picture/diagram graphics (excluding surrounding paragraph text).
-- For example, if the diagram is in the top-middle region of the page, box_2d might be [50, 150, 450, 850].`;
-
-  const userPrompt = `Target Diagram Request: "${diagramPrompt}"\nPage text context:\n${pdfExtraction.pages.find((p) => p.pageNumber === targetPageNumber)?.text || ""}`;
+  const pageText = pdfExtraction.pages.find((p) => p.pageNumber === targetPageNumber)?.text || "";
+  const userPrompt = `User Search Prompt: "${searchPrompt}"\nTarget Page: ${targetPageNumber}\nPage text context:\n${pageText}`;
 
   const responseText = await callLLM("scan", userPrompt, systemPrompt, base64Data, "image/webp");
   
@@ -536,26 +585,34 @@ Rules for "box_2d":
     }
   }
 
-  // Crop the actual picture/diagram image using AI bounding box
-  let croppedDiagramWebP = pageImageWebP;
+  // Crop the actual picture/diagram image using AI bounding box if returned
+  let croppedDiagramWebP: string | null = null;
   if (Array.isArray(parsed.box_2d) && parsed.box_2d.length === 4) {
     try {
       croppedDiagramWebP = await cropWebPImage(pageImageWebP, parsed.box_2d, 0.90);
     } catch (e) {
-      console.warn("Failed to crop diagram with box_2d, falling back to page image:", e);
+      console.warn("Failed to crop diagram with box_2d:", e);
     }
   }
 
+  const frontText = parsed.front?.trim() || searchPrompt;
+  const backText = parsed.back?.trim() || (croppedDiagramWebP ? "Visual diagram illustration" : "");
+
   return {
-    front: parsed.front || diagramPrompt,
-    back: "", // No text description — picture only on the back!
-    tags: parsed.tags || "diagram, pdf",
-    sourceTerm: parsed.sourceTerm || parsed.front || diagramPrompt,
+    front: frontText,
+    back: backText,
+    tags: parsed.tags || "definition, pdf",
+    sourceTerm: parsed.sourceTerm?.trim() || frontText,
     sourcePage: targetPageNumber,
     sourceMode: "document",
-    back_image_url: croppedDiagramWebP,
+    ...(croppedDiagramWebP ? { back_image_url: croppedDiagramWebP } : {}),
   };
 }
+
+/**
+ * Backward compatibility alias for definitionSearchInPdfWithAI
+ */
+export const extractDiagramFromPdfWithAI = definitionSearchInPdfWithAI;
 
 /**
  * Two-step smart scan: identifies definable terms first, then extracts definitions.
@@ -564,10 +621,11 @@ Rules for "box_2d":
 export async function smartScanPdfForFlashcards(
   text: string,
   onProgress?: (step: number, message: string) => void,
+  customInstructions?: string,
 ): Promise<PdfGeneratedFlashcard[]> {
   // Step 1: Identify terms
   onProgress?.(1, "AI is identifying definable terms in the PDF...");
-  const terms = await identifyDefinableTerms(text);
+  const terms = await identifyDefinableTerms(text, customInstructions);
 
   if (terms.length === 0) {
     return [];
@@ -575,7 +633,7 @@ export async function smartScanPdfForFlashcards(
 
   // Step 2: Extract definitions for identified terms
   onProgress?.(2, `Found ${terms.length} terms. AI is now extracting definitions...`);
-  const cards = await extractDefinitionsForTerms(text, terms);
+  const cards = await extractDefinitionsForTerms(text, terms, customInstructions);
 
   return cards;
 }

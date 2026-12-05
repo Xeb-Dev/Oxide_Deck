@@ -49,10 +49,11 @@ import DeckDetailView from "./folders/DeckDetailView";
 
 interface FoldersProps {
   currentNav: {
-    page: "dashboard" | "folders" | "create" | "revision" | "settings" | "tests" | "scores" | "mock";
+    page: "dashboard" | "folders" | "create" | "revision" | "settings" | "tests" | "scores" | "mock" | "memorize";
     deckId?: string;
     folderId?: string;
     openModal?: "subject" | "folder" | "deck";
+    createTab?: 'manual' | 'ai-text' | 'ai-url' | 'ai-camera' | 'ai-pdf';
   };
   setCurrentNav: (nav: any) => void;
   onSidebarRefresh: () => void;
@@ -506,6 +507,13 @@ export default function Folders({ currentNav, setCurrentNav, onSidebarRefresh }:
           onNavigateBack={() => setCurrentNav({ page: "folders" })}
           onNavigateRevision={(mode) =>
             setCurrentNav({ page: "revision", deckId: selectedDeck.id, revisionMode: mode })
+          }
+          onNavigateMemorize={() =>
+            setCurrentNav({
+              page: "memorize",
+              deckId: selectedDeck.id,
+              returnNav: { page: "folders", deckId: selectedDeck.id },
+            })
           }
           onQrShare={() => handleQrShareDeck(selectedDeck)}
           onExport={() => handleExportDeck(selectedDeck.id)}

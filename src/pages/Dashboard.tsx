@@ -245,6 +245,19 @@ export default function Dashboard({ setCurrentNav }: DashboardProps) {
                     >
                       <Bot size={14} /> Teach AI
                     </button>
+                    <button
+                      className="bento-btn bento-btn-hero-secondary"
+                      onClick={() =>
+                        setCurrentNav({
+                          page: "memorize",
+                          deckId: "all",
+                          returnNav: { page: "dashboard" },
+                        })
+                      }
+                      title="Train Verbatim Memory & Keywords on Due Cards"
+                    >
+                      <Brain size={14} /> Memorise
+                    </button>
                   </>
                 ) : (
                   <button
@@ -487,6 +500,19 @@ export default function Dashboard({ setCurrentNav }: DashboardProps) {
                     title="Teach to AI"
                   >
                     Teach
+                  </button>
+                  <button
+                    className="bento-deck-action-btn"
+                    onClick={() =>
+                      setCurrentNav({
+                        page: "memorize",
+                        deckId: deck.id,
+                        returnNav: { page: "dashboard" },
+                      })
+                    }
+                    title="Train Verbatim Memory & Keywords"
+                  >
+                    Memorise
                   </button>
                 </div>
               </div>

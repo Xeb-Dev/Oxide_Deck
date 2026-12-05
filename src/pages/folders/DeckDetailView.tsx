@@ -8,6 +8,7 @@ import {
   Edit3,
   Trash2,
   FileText,
+  Brain,
 } from "lucide-react";
 import MathText from "../../components/MathText";
 import FlashcardImage from "../../components/FlashcardImage";
@@ -20,6 +21,7 @@ interface DeckDetailViewProps {
   deckCards: Flashcard[];
   onNavigateBack: () => void;
   onNavigateRevision: (mode: "flashcard" | "quiz" | "teach") => void;
+  onNavigateMemorize?: () => void;
   onQrShare: () => void;
   onExport: () => void;
   onAddCard: () => void;
@@ -32,6 +34,7 @@ export default function DeckDetailView({
   deckCards,
   onNavigateBack,
   onNavigateRevision,
+  onNavigateMemorize,
   onQrShare,
   onExport,
   onAddCard,
@@ -96,6 +99,15 @@ export default function DeckDetailView({
           </button>
           <button
             className="notion-btn secondary"
+            onClick={onNavigateMemorize}
+            disabled={deckCards.length === 0}
+            title="Train verbatim memory, keywords, or translations on this deck"
+          >
+            <Brain size={16} />
+            Memorise
+          </button>
+          <button
+            className="notion-btn secondary"
             title="Share via Encrypted QR Code"
             onClick={onQrShare}
           >
@@ -125,6 +137,7 @@ export default function DeckDetailView({
             className="notion-btn secondary"
             style={{ fontSize: "0.85rem", padding: "6px 12px" }}
             onClick={onAddCard}
+            title="Quick Scan (AI Camera / Image OCR)"
           >
             <Plus size={14} /> Add Card
           </button>

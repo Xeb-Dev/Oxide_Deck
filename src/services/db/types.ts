@@ -62,7 +62,7 @@ export interface Flashcard {
 export interface RevisionHistory {
   id: string;
   flashcard_id: string | null;
-  type: 'flashcard' | 'quiz' | 'mock' | 'teach';
+  type: 'flashcard' | 'quiz' | 'mock' | 'teach' | 'memorize';
   score: number;
   reviewed_at: string;
   /** FSRS Rating (1=Again, 2=Hard, 3=Good, 4=Easy). Null for legacy/quiz rows. */

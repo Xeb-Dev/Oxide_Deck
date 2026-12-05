@@ -190,6 +190,16 @@ export default function NotificationSettings({
                 onChange={(e) => onChange("streakAllowTeachMode", e.target.checked)}
               />
             </SettingRow>
+
+            <SettingRow
+              label="Count Memorise Mode Sessions"
+            >
+              <input
+                type="checkbox"
+                checked={settings.streakAllowMemorize ?? true}
+                onChange={(e) => onChange("streakAllowMemorize", e.target.checked)}
+              />
+            </SettingRow>
           </SettingCard>
 
           {/* Active Streak Days / Rest Days Card */}
