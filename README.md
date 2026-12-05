@@ -37,7 +37,7 @@ When you want to put your knowledge to the test, Oxide Deck also includes an int
 <div align="center">
 
 <!-- PASTE YOUR VIDEO LINK / EMBED HERE -->
-[![Watch the Download & Setup Video](https://img.shields.io/badge/▶%20Watch%20Video-How%20to%20Download%20%26%20Install-red?style=for-the-badge&logo=youtube)](https://github.com/Xeb-Dev/oxide_deck/releases/latest)
+[![Watch the Download & Setup Video](https://img.shields.io/badge/▶%20Watch%20Video-How%20to%20Download%20%26%20Install-red?style=for-the-badge&logo=youtube)](https://youtu.be/mnhzEa8PjI8)
 
 <!-- 
 Tip: You can also embed an MP4 video or GIF directly using standard Markdown or HTML:
