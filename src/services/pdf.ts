@@ -217,31 +217,71 @@ export function buildPdfHighlightMap(matches: PdfHighlightMatch[]): Record<numbe
   );
 }
 
+function clonePdfBytes(arrayBuffer: ArrayBuffer | ArrayBufferLike | Uint8Array): Uint8Array {
+  if (arrayBuffer instanceof Uint8Array) {
+    // Always copy so pdfjs worker transfer never detaches the caller's Uint8Array buffer
+    const copy = new Uint8Array(arrayBuffer.byteLength);
+    copy.set(arrayBuffer);
+    return copy;
+  }
+  return new Uint8Array(arrayBuffer.slice(0));
+}
+
+export async function openPdfRenderer(
+  arrayBuffer: ArrayBuffer | ArrayBufferLike | Uint8Array
+): Promise<{
+  pageCount: number;
+  renderPageToWebP: (pageNumber: number, scale?: number) => Promise<string>;
+  destroy: () => Promise<void>;
+}> {
+  const data = clonePdfBytes(arrayBuffer);
+  const loadingTask = pdfjs.getDocument({ data });
+  const pdf = await loadingTask.promise;
+
+  return {
+    pageCount: pdf.numPages,
+    renderPageToWebP: async (pageNumber: number, scale = 2.0) => {
+      const validPageNum = Math.max(1, Math.min(pageNumber, pdf.numPages));
+      const page = await pdf.getPage(validPageNum);
+      const viewport = page.getViewport({ scale });
+
+      const canvas = document.createElement("canvas");
+      const context = canvas.getContext("2d");
+      if (!context) {
+        throw new Error("Canvas 2D context unavailable.");
+      }
+
+      canvas.width = viewport.width;
+      canvas.height = viewport.height;
+
+      // Paint opaque white background so transparent PDF vector diagrams render crisply
+      context.fillStyle = "#ffffff";
+      context.fillRect(0, 0, canvas.width, canvas.height);
+
+      await page.render({ canvasContext: context, viewport } as any).promise;
+      page.cleanup();
+      const rawDataUrl = canvas.toDataURL("image/png");
+      return convertToWebP(rawDataUrl, 0.88, 1600);
+    },
+    destroy: async () => {
+      try {
+        await pdf.destroy();
+      } catch {
+        // ignore cleanup errors
+      }
+    },
+  };
+}
+
 export async function renderPdfPageToImage(
   arrayBuffer: ArrayBuffer | ArrayBufferLike | Uint8Array,
   pageNumber: number,
   scale = 1.5
 ): Promise<string> {
-  const data = arrayBuffer instanceof Uint8Array
-    ? arrayBuffer
-    : new Uint8Array(arrayBuffer.slice(0));
-  const loadingTask = pdfjs.getDocument({ data });
-  const pdf = await loadingTask.promise;
-
-  const validPageNum = Math.max(1, Math.min(pageNumber, pdf.numPages));
-  const page = await pdf.getPage(validPageNum);
-  const viewport = page.getViewport({ scale });
-
-  const canvas = document.createElement("canvas");
-  const context = canvas.getContext("2d");
-  if (!context) {
-    throw new Error("Canvas 2D context unavailable.");
+  const renderer = await openPdfRenderer(arrayBuffer);
+  try {
+    return await renderer.renderPageToWebP(pageNumber, scale);
+  } finally {
+    await renderer.destroy();
   }
-
-  canvas.width = viewport.width;
-  canvas.height = viewport.height;
-
-  await page.render({ canvasContext: context, viewport } as any).promise;
-  const rawDataUrl = canvas.toDataURL("image/png");
-  return convertToWebP(rawDataUrl, 0.85);
 }

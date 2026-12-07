@@ -9,6 +9,7 @@ import TestPage from "./pages/Test";
 import ScoresPage from "./pages/Scores";
 import MockExamPage from "./pages/MockExam";
 import MemorizePage from "./pages/Memorize";
+import DiagramsPage from "./pages/Diagrams";
 import { loadWebDavConfig, getSyncIntervalSeconds } from "./services/webdavService";
 import {
   performOptimizedPeriodicSync,
@@ -17,7 +18,7 @@ import {
 import "./App.css";
 
 interface NavigationState {
-  page: 'dashboard' | 'folders' | 'create' | 'revision' | 'settings' | 'tests' | 'scores' | 'mock' | 'memorize';
+  page: 'dashboard' | 'folders' | 'create' | 'revision' | 'settings' | 'tests' | 'scores' | 'mock' | 'memorize' | 'diagrams';
   deckId?: string;
   folderId?: string;
   subjectId?: string;
@@ -27,7 +28,7 @@ interface NavigationState {
   openModal?: 'subject' | 'folder' | 'deck';
   createTab?: 'manual' | 'ai-text' | 'ai-url' | 'ai-camera' | 'ai-pdf';
   returnNav?: {
-    page: 'dashboard' | 'folders' | 'create' | 'revision' | 'settings' | 'tests' | 'scores' | 'mock' | 'memorize';
+    page: 'dashboard' | 'folders' | 'create' | 'revision' | 'settings' | 'tests' | 'scores' | 'mock' | 'memorize' | 'diagrams';
     deckId?: string;
     folderId?: string;
     subjectId?: string;
@@ -269,6 +270,14 @@ function App() {
         );
       case 'memorize':
         return <MemorizePage currentNav={currentNav} setCurrentNav={handleNavChange} />;
+      case 'diagrams':
+        return (
+          <DiagramsPage
+            currentNav={currentNav}
+            setCurrentNav={handleNavChange}
+            onSidebarRefresh={triggerSidebarRefresh}
+          />
+        );
       case 'scores':
         return <ScoresPage setCurrentNav={handleNavChange} />;
       case 'settings':

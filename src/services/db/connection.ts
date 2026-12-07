@@ -18,6 +18,20 @@ export async function getDB(): Promise<Database> {
       } catch (e) {
         logger.warn("Database", "Could not set SQLite pragmas", e);
       }
+
+      // Idempotently ensure diagram columns exist on brand-new or existing DBs
+      try {
+        const deckCols = await db.select<{ name: string }[]>("PRAGMA table_info(decks)");
+        if (!deckCols.some((c) => c.name === "deck_type")) {
+          await db.execute("ALTER TABLE decks ADD COLUMN deck_type TEXT NOT NULL DEFAULT 'standard'");
+        }
+        const cardCols = await db.select<{ name: string }[]>("PRAGMA table_info(flashcards)");
+        if (!cardCols.some((c) => c.name === "diagram_data")) {
+          await db.execute("ALTER TABLE flashcards ADD COLUMN diagram_data TEXT");
+        }
+      } catch (e) {
+        logger.warn("Database", "Could not verify diagram schema columns", e);
+      }
       return db;
     })();
   }

@@ -135,3 +135,75 @@ export function cropWebPImage(
     img.src = imageDataUrl;
   });
 }
+
+/**
+ * Crops a diagram region with an outer normalized margin (0..1000 scale) so edge labels are preserved.
+ */
+export function cropWebPImageWithPadding(
+  imageDataUrl: string,
+  box_2d: [number, number, number, number],
+  paddingNorm = 18,
+  quality = 0.90
+): Promise<string> {
+  let [ymin, xmin, ymax, xmax] = box_2d;
+  if (ymax <= 100 && xmax <= 100 && (ymax > 1 || xmax > 1)) {
+    ymin *= 10;
+    xmin *= 10;
+    ymax *= 10;
+    xmax *= 10;
+  }
+  const padded: [number, number, number, number] = [
+    Math.max(0, ymin - paddingNorm),
+    Math.max(0, xmin - paddingNorm),
+    Math.min(1000, ymax + paddingNorm),
+    Math.min(1000, xmax + paddingNorm),
+  ];
+  return cropWebPImage(imageDataUrl, padded, quality);
+}
+
+/**
+ * Resolves any image source ("data:..." or "media://..." or asset URL) to { base64, mimeType }
+ * suitable for multimodal Vision AI requests without CORS canvas tainting.
+ */
+export async function resolveImageToBase64(
+  imageUrl: string
+): Promise<{ base64: string; mimeType: string }> {
+  if (imageUrl.startsWith("data:")) {
+    const [header, payload] = imageUrl.split(",");
+    const mimeMatch = header.match(/^data:([^;]+);base64$/i);
+    return {
+      mimeType: mimeMatch ? mimeMatch[1] : "image/webp",
+      base64: (payload || "").trim(),
+    };
+  }
+
+  const { resolveMediaUrl } = await import("../services/mediaService");
+  const resolvedUrl = (await resolveMediaUrl(imageUrl)) || imageUrl;
+
+  try {
+    const resp = await fetch(resolvedUrl);
+    const blob = await resp.blob();
+    const dataUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        if (typeof reader.result === "string") resolve(reader.result);
+        else reject(new Error("Empty FileReader result"));
+      };
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(blob);
+    });
+    const [header, payload] = dataUrl.split(",");
+    const mimeMatch = header.match(/^data:([^;]+);base64$/i);
+    return {
+      mimeType: mimeMatch ? mimeMatch[1] : blob.type || "image/webp",
+      base64: (payload || "").trim(),
+    };
+  } catch {
+    const webpUrl = await convertToWebP(resolvedUrl, 0.88);
+    const [, payload] = webpUrl.split(",");
+    return {
+      mimeType: "image/webp",
+      base64: (payload || "").trim(),
+    };
+  }
+}

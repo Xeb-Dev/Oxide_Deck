@@ -64,6 +64,7 @@ export async function exportDeck(deckId: string): Promise<string> {
       name: deck.name,
       icon: deck.icon,
       description: deck.description,
+      deck_type: deck.deck_type || "standard",
     },
     flashcards: cards.map((c) => ({
       front: c.front,
@@ -72,6 +73,7 @@ export async function exportDeck(deckId: string): Promise<string> {
       image_url: c.image_url || null,
       front_image_url: c.front_image_url || null,
       back_image_url: c.back_image_url || null,
+      diagram_data: c.diagram_data || null,
     })),
   };
 
@@ -116,6 +118,7 @@ export async function exportFolder(folderId: string): Promise<string> {
         image_url: c.image_url || null,
         front_image_url: c.front_image_url || null,
         back_image_url: c.back_image_url || null,
+        diagram_data: c.diagram_data || null,
       });
     }
   }
@@ -173,6 +176,7 @@ export async function exportSubject(subjectId: string): Promise<string> {
         image_url: c.image_url || null,
         front_image_url: c.front_image_url || null,
         back_image_url: c.back_image_url || null,
+        diagram_data: c.diagram_data || null,
       });
     }
   }
@@ -212,6 +216,7 @@ export async function getDeckPackagePayload(deckId: string): Promise<any> {
       name: deck.name,
       icon: deck.icon,
       description: deck.description,
+      deck_type: deck.deck_type || "standard",
     },
     flashcards: cards.map((c) => ({
       front: c.front,
@@ -220,6 +225,7 @@ export async function getDeckPackagePayload(deckId: string): Promise<any> {
       image_url: c.image_url || null,
       front_image_url: c.front_image_url || null,
       back_image_url: c.back_image_url || null,
+      diagram_data: c.diagram_data || null,
     })),
   };
 }
@@ -257,6 +263,7 @@ export async function getFolderPackagePayload(folderId: string): Promise<any> {
         image_url: c.image_url || null,
         front_image_url: c.front_image_url || null,
         back_image_url: c.back_image_url || null,
+        diagram_data: c.diagram_data || null,
       });
     }
   }
@@ -308,6 +315,7 @@ export async function getSubjectPackagePayload(subjectId: string): Promise<any> 
         image_url: c.image_url || null,
         front_image_url: c.front_image_url || null,
         back_image_url: c.back_image_url || null,
+        diagram_data: c.diagram_data || null,
       });
     }
   }
@@ -362,7 +370,14 @@ export async function importOxidePackage(
   if (packageType === "deck") {
     const deckMeta = data.deck || {};
     const deckName = deckMeta.name || file.name.replace(/\.[^/.]+$/, "");
-    const newDeck = await createDeck(deckName, validTargetFolderId, deckMeta.icon || "🎴", deckMeta.description || "");
+    const deckType = deckMeta.deck_type === "diagram" ? "diagram" : "standard";
+    const newDeck = await createDeck(
+      deckName,
+      validTargetFolderId,
+      deckMeta.icon || (deckType === "diagram" ? "📐" : "🎴"),
+      deckMeta.description || "",
+      deckType
+    );
 
     const cards = data.flashcards || [];
     let importedCards = 0;
@@ -374,7 +389,8 @@ export async function importOxidePackage(
         c.tags || "",
         c.image_url || null,
         c.front_image_url || null,
-        c.back_image_url || null
+        c.back_image_url || null,
+        c.diagram_data || null
       );
       importedCards++;
     }
@@ -425,7 +441,14 @@ export async function importOxidePackage(
         mappedFolderId = validTargetFolderId;
       }
 
-      const created = await createDeck(d.name, mappedFolderId, d.icon || "🎴", d.description || "");
+      const deckType = d.deck_type === "diagram" ? "diagram" : "standard";
+      const created = await createDeck(
+        d.name,
+        mappedFolderId,
+        d.icon || (deckType === "diagram" ? "📐" : "🎴"),
+        d.description || "",
+        deckType
+      );
       deckIdMap.set(d.id, created.id);
       importedDecks++;
     }
@@ -446,7 +469,8 @@ export async function importOxidePackage(
           c.tags || "",
           c.image_url || null,
           c.front_image_url || null,
-          c.back_image_url || null
+          c.back_image_url || null,
+          c.diagram_data || null
         );
         importedCards++;
       }
@@ -488,7 +512,14 @@ export async function importOxidePackage(
     let importedDecks = 0;
     for (const d of rawDecks) {
       const mappedFolderId = d.folder_id ? folderIdMap.get(d.folder_id) || null : null;
-      const created = await createDeck(d.name, mappedFolderId, d.icon || "🎴", d.description || "");
+      const deckType = d.deck_type === "diagram" ? "diagram" : "standard";
+      const created = await createDeck(
+        d.name,
+        mappedFolderId,
+        d.icon || (deckType === "diagram" ? "📐" : "🎴"),
+        d.description || "",
+        deckType
+      );
       deckIdMap.set(d.id, created.id);
       importedDecks++;
     }
@@ -509,7 +540,8 @@ export async function importOxidePackage(
           c.tags || "",
           c.image_url || null,
           c.front_image_url || null,
-          c.back_image_url || null
+          c.back_image_url || null,
+          c.diagram_data || null
         );
         importedCards++;
       }

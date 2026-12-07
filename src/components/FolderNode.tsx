@@ -219,9 +219,26 @@ export default function FolderNode({
                   window.dispatchEvent(new Event("oxide-deck-db-refresh"));
                 }}
               >
-                <div className="deck-card-header">
-                  <span className="deck-card-emoji">{deck.icon || "🎴"}</span>
-                  <span className="deck-card-title">{deck.name}</span>
+                <div className="deck-card-header" style={{ justifyContent: "space-between" }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: "8px", minWidth: 0 }}>
+                    <span className="deck-card-emoji">{deck.icon || (deck.deck_type === "diagram" ? "📐" : "🎴")}</span>
+                    <span className="deck-card-title">{deck.name}</span>
+                  </div>
+                  {deck.deck_type === "diagram" && (
+                    <span
+                      style={{
+                        fontSize: "0.66rem",
+                        fontWeight: 700,
+                        padding: "2px 6px",
+                        borderRadius: "999px",
+                        backgroundColor: "rgba(35, 131, 226, 0.14)",
+                        color: "var(--accent-color)",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      Diagram
+                    </span>
+                  )}
                 </div>
                 <p className="deck-card-desc">{deck.description || "No description."}</p>
                 <div className="deck-card-meta">

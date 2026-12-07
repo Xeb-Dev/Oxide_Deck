@@ -1,8 +1,49 @@
 import { getDB, generateUUID } from "./connection";
-import type { Flashcard } from "./types";
+import type { Flashcard, DiagramData, DiagramLabel } from "./types";
 import { cardFromRow, rowFromCard, getFSRS, ratingToScore, type Grade, type Rating } from "../fsrs";
 import { addRevisionHistory } from "./revisionHistory";
 import { triggerBackgroundSyncIfEnabled } from "../syncEngine";
+
+export function parseDiagramData(raw?: string | null): DiagramData {
+  if (!raw) return { labels: [] };
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && Array.isArray(parsed.labels)) {
+      const labels: DiagramLabel[] = parsed.labels
+        .filter((l: any) => l && typeof l.text === "string")
+        .map((l: any, idx: number) => ({
+          id: typeof l.id === "string" && l.id ? l.id : `lbl-${idx + 1}`,
+          number: idx + 1,
+          text: l.text.trim(),
+          box_2d:
+            Array.isArray(l.box_2d) &&
+            l.box_2d.length === 4 &&
+            l.box_2d.every((n: any) => typeof n === "number" && Number.isFinite(n))
+              ? (l.box_2d as [number, number, number, number])
+              : null,
+        }));
+      return { labels };
+    }
+  } catch (err) {
+    console.warn("Failed to parse diagram_data JSON:", err);
+  }
+  return { labels: [] };
+}
+
+export function serializeDiagramData(data?: DiagramData | null): string | null {
+  if (!data || !Array.isArray(data.labels) || data.labels.length === 0) {
+    return null;
+  }
+  const normalized: DiagramData = {
+    labels: data.labels.map((l, idx) => ({
+      id: l.id || `lbl-${idx + 1}`,
+      number: idx + 1,
+      text: l.text.trim(),
+      box_2d: l.box_2d || null,
+    })),
+  };
+  return JSON.stringify(normalized);
+}
 
 export async function getFlashcards(deckId: string): Promise<Flashcard[]> {
   const db = await getDB();
@@ -24,7 +65,8 @@ export async function createFlashcard(
   tags: string | null = "",
   imageUrl: string | null = null,
   frontImageUrl: string | null = null,
-  backImageUrl: string | null = null
+  backImageUrl: string | null = null,
+  diagramData: string | null = null
 ): Promise<Flashcard> {
   const db = await getDB();
   const id = generateUUID();
@@ -34,8 +76,8 @@ export async function createFlashcard(
   const bImg = backImageUrl || null;
 
   await db.execute(
-    "INSERT INTO flashcards (id, deck_id, front, back, tags, ease, interval_days, repetitions, next_review, created_at, stability, difficulty, state, reps, lapses, elapsed_days, scheduled_days, last_review, image_url, front_image_url, back_image_url) VALUES ($1, $2, $3, $4, $5, 2.5, 0, 0, $6, $7, 0, 0, 0, 0, 0, 0, 0, NULL, $8, $9, $10)",
-    [id, deckId, front, back, tags, now, now, fImg, fImg, bImg]
+    "INSERT INTO flashcards (id, deck_id, front, back, tags, ease, interval_days, repetitions, next_review, created_at, stability, difficulty, state, reps, lapses, elapsed_days, scheduled_days, last_review, image_url, front_image_url, back_image_url, diagram_data) VALUES ($1, $2, $3, $4, $5, 2.5, 0, 0, $6, $7, 0, 0, 0, 0, 0, 0, 0, NULL, $8, $9, $10, $11)",
+    [id, deckId, front, back, tags, now, now, fImg, fImg, bImg, diagramData]
   );
   triggerBackgroundSyncIfEnabled("new flashcard");
   return {
@@ -60,6 +102,7 @@ export async function createFlashcard(
     image_url: fImg,
     front_image_url: fImg,
     back_image_url: bImg,
+    diagram_data: diagramData,
   };
 }
 
@@ -70,16 +113,24 @@ export async function updateFlashcard(
   tags: string | null,
   imageUrl: string | null = null,
   frontImageUrl: string | null = null,
-  backImageUrl: string | null = null
+  backImageUrl: string | null = null,
+  diagramData?: string | null
 ): Promise<void> {
   const db = await getDB();
   const fImg = frontImageUrl || imageUrl || null;
   const bImg = backImageUrl || null;
 
-  await db.execute(
-    "UPDATE flashcards SET front = $1, back = $2, tags = $3, image_url = $4, front_image_url = $5, back_image_url = $6 WHERE id = $7",
-    [front, back, tags, fImg, fImg, bImg, id]
-  );
+  if (diagramData !== undefined) {
+    await db.execute(
+      "UPDATE flashcards SET front = $1, back = $2, tags = $3, image_url = $4, front_image_url = $5, back_image_url = $6, diagram_data = $7 WHERE id = $8",
+      [front, back, tags, fImg, fImg, bImg, diagramData, id]
+    );
+  } else {
+    await db.execute(
+      "UPDATE flashcards SET front = $1, back = $2, tags = $3, image_url = $4, front_image_url = $5, back_image_url = $6 WHERE id = $7",
+      [front, back, tags, fImg, fImg, bImg, id]
+    );
+  }
   triggerBackgroundSyncIfEnabled("update flashcard");
 }
 

@@ -52,6 +52,7 @@ fn create_test_flashcard(id: &str, deck_id: &str, front: &str, back: &str) -> Fl
         image_url: None,
         front_image_url: None,
         back_image_url: None,
+        diagram_data: None,
         updated_at: Some("2026-09-06T12:00:00Z".to_string()),
     }
 }
@@ -91,6 +92,7 @@ fn test_addition_and_deletion_of_all_entity_types() {
         name: "Cortex Layers".to_string(),
         icon: Some("🗂️".to_string()),
         description: Some("Deck description".to_string()),
+        deck_type: None,
         created_at: "2026-09-06T10:02:00Z".to_string(),
         updated_at: Some("2026-09-06T10:02:00Z".to_string()),
     });
@@ -280,6 +282,7 @@ fn test_sync_two_devices_with_completely_different_cards() {
         name: "Biology".to_string(),
         icon: None,
         description: None,
+        deck_type: None,
         created_at: "2026-09-06T10:00:00Z".to_string(),
         updated_at: Some("2026-09-06T10:00:00Z".to_string()),
     });
@@ -294,6 +297,7 @@ fn test_sync_two_devices_with_completely_different_cards() {
         name: "Physics".to_string(),
         icon: None,
         description: None,
+        deck_type: None,
         created_at: "2026-09-06T11:00:00Z".to_string(),
         updated_at: Some("2026-09-06T11:00:00Z".to_string()),
     });
@@ -336,6 +340,7 @@ fn test_sync_speed_and_reliability_stress_benchmark() {
             name: format!("Deck A {}", d),
             icon: None,
             description: None,
+            deck_type: None,
             created_at: "2026-09-06T10:00:00Z".to_string(),
             updated_at: Some("2026-09-06T10:00:00Z".to_string()),
         });
@@ -345,6 +350,7 @@ fn test_sync_speed_and_reliability_stress_benchmark() {
             name: format!("Deck B {}", d),
             icon: None,
             description: None,
+            deck_type: None,
             created_at: "2026-09-06T10:00:00Z".to_string(),
             updated_at: Some("2026-09-06T10:00:00Z".to_string()),
         });
@@ -455,6 +461,7 @@ async fn test_sqlite_foreign_key_cascades_and_tombstone_application() {
             name TEXT NOT NULL,
             icon TEXT,
             description TEXT,
+            deck_type TEXT NOT NULL DEFAULT 'standard',
             created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
             updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY(folder_id) REFERENCES folders(id) ON DELETE SET NULL
@@ -481,6 +488,7 @@ async fn test_sqlite_foreign_key_cascades_and_tombstone_application() {
             image_url TEXT,
             front_image_url TEXT,
             back_image_url TEXT,
+            diagram_data TEXT,
             updated_at DATETIME,
             FOREIGN KEY(deck_id) REFERENCES decks(id) ON DELETE CASCADE
         );
@@ -643,6 +651,7 @@ fn test_folder_and_deck_parent_unassignment_on_parent_deletion() {
         name: "Child Deck".to_string(),
         icon: None,
         description: None,
+        deck_type: None,
         created_at: "2026-09-06T10:00:00Z".to_string(),
         updated_at: Some("2026-09-06T10:00:00Z".to_string()),
     });
@@ -811,6 +820,47 @@ fn test_tombstone_60_day_ttl_purging() {
     // Ancient tombstone should be pruned, recent tombstone kept
     assert_eq!(merged.tombstones.len(), 1);
     assert_eq!(merged.tombstones[0].entity_id, "recent_card");
+}
+
+// ============================================================================
+// TEST 12: Diagram Deck Type and Diagram Data Sync Preservation
+// ============================================================================
+#[test]
+fn test_diagram_deck_and_diagram_data_sync_merge() {
+    let mut device_a = create_test_package("device_a", "Phone");
+    let mut device_b = create_test_package("device_b", "Desktop");
+
+    let diagram_json = r#"{"labels":[{"id":"lbl-1","number":1,"text":"Aorta","box_2d":[120,300,180,450]}]}"#;
+
+    device_a.decks.push(Deck {
+        id: "deck_heart".to_string(),
+        folder_id: None,
+        name: "Heart Anatomy".to_string(),
+        icon: Some("📐".to_string()),
+        description: Some("Heart diagrams".to_string()),
+        deck_type: Some("diagram".to_string()),
+        created_at: "2026-09-06T10:00:00Z".to_string(),
+        updated_at: Some("2026-09-06T10:00:00Z".to_string()),
+    });
+
+    let mut card_a = create_test_flashcard("heart_card_1", "deck_heart", "Human Heart", "Four-chambered cardiac pump");
+    card_a.back_image_url = Some("media://heart.webp".to_string());
+    card_a.diagram_data = Some(diagram_json.to_string());
+    device_a.flashcards.push(card_a.clone());
+
+    // Device B reviews the diagram card (advancing FSRS) without altering diagram_data
+    let mut card_b = card_a.clone();
+    card_b.reps = Some(3);
+    card_b.last_review = Some("2026-09-06T18:00:00Z".to_string());
+    device_b.decks = device_a.decks.clone();
+    device_b.flashcards.push(card_b);
+
+    let merged = merge_sync_packages(device_a, device_b);
+    assert_eq!(merged.decks.len(), 1);
+    assert_eq!(merged.decks[0].deck_type.as_deref(), Some("diagram"));
+    assert_eq!(merged.flashcards.len(), 1);
+    assert_eq!(merged.flashcards[0].diagram_data.as_deref(), Some(diagram_json));
+    assert_eq!(merged.flashcards[0].reps, Some(3));
 }
 
 

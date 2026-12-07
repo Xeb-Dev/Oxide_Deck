@@ -4,7 +4,7 @@ import { syncNativeWidget } from "../widgetService";
 
 export async function addRevisionHistory(
   flashcardId: string | null,
-  type: 'flashcard' | 'quiz' | 'mock' | 'teach' | 'memorize',
+  type: 'flashcard' | 'quiz' | 'mock' | 'teach' | 'memorize' | 'diagram',
   score: number,
   rating: number | null = null
 ): Promise<void> {
@@ -61,7 +61,7 @@ export async function getStats(): Promise<Stats> {
       COUNT(CASE WHEN type = 'flashcard' OR type IS NULL THEN 1 END) as flashcards,
       COUNT(CASE WHEN type = 'quiz' OR type = 'mock' THEN 1 END) as quizzes,
       COUNT(CASE WHEN type = 'teach' THEN 1 END) as teaches,
-      COUNT(CASE WHEN type = 'memorize' THEN 1 END) as memorizes
+      COUNT(CASE WHEN type = 'memorize' OR type = 'diagram' THEN 1 END) as memorizes
      FROM revision_history 
      GROUP BY date(reviewed_at, 'localtime')`
   );

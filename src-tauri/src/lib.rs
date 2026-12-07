@@ -162,6 +162,59 @@ pub fn run() {
                 .add_migrations("sqlite:oxide_deck.db", migrations::get_migrations())
                 .build(),
         )
+        .setup(|app| {
+            use tauri::Manager;
+            if let Ok(app_data_dir) = app.path().app_data_dir() {
+                let db_path = app_data_dir.join("oxide_deck.db");
+                if db_path.exists() {
+                    if let Some(db_str) = db_path.to_str() {
+                        let db_url = format!("sqlite://{}", db_str);
+                        tauri::async_runtime::block_on(async move {
+                            use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+                            use std::str::FromStr;
+                            if let Ok(opts) = SqliteConnectOptions::from_str(&db_url) {
+                                let opts = opts.busy_timeout(std::time::Duration::from_secs(5));
+                                if let Ok(pool) = SqlitePoolOptions::new().max_connections(1).connect_with(opts).await {
+                                    // Clean up any stale v17+ entries in _sqlx_migrations (e.g. from prior dev builds)
+                                    let _ = sqlx::query("DELETE FROM _sqlx_migrations WHERE version >= 17")
+                                        .execute(&pool)
+                                        .await;
+
+                                    // Idempotently ensure diagram columns exist
+                                    let deck_cols: Vec<(i64, String, String, i64, Option<String>, i64)> =
+                                        sqlx::query_as("PRAGMA table_info(decks)")
+                                            .fetch_all(&pool)
+                                            .await
+                                            .unwrap_or_default();
+                                    if !deck_cols.iter().any(|c| c.1 == "deck_type") {
+                                        let _ = sqlx::query(
+                                            "ALTER TABLE decks ADD COLUMN deck_type TEXT NOT NULL DEFAULT 'standard'",
+                                        )
+                                        .execute(&pool)
+                                        .await;
+                                    }
+
+                                    let card_cols: Vec<(i64, String, String, i64, Option<String>, i64)> =
+                                        sqlx::query_as("PRAGMA table_info(flashcards)")
+                                            .fetch_all(&pool)
+                                            .await
+                                            .unwrap_or_default();
+                                    if !card_cols.iter().any(|c| c.1 == "diagram_data") {
+                                        let _ = sqlx::query(
+                                            "ALTER TABLE flashcards ADD COLUMN diagram_data TEXT",
+                                        )
+                                        .execute(&pool)
+                                        .await;
+                                    }
+                                    pool.close().await;
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             fetch_url_html,
             proxy_post_request,

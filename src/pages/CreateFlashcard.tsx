@@ -2,7 +2,16 @@ import React, { useState, useRef } from "react";
 
 import { invoke } from "@tauri-apps/api/core";
 
-import { getDecks, createFlashcard, createDeck, getFolders, Deck, Folder } from "../services/db";
+import {
+  getDecks,
+  createFlashcard,
+  createDeck,
+  getFolders,
+  parseDiagramData,
+  Deck,
+  DeckType,
+  Folder,
+} from "../services/db";
 
 import {
   scanTextForFlashcards,
@@ -10,6 +19,7 @@ import {
   scanPdfTextForFlashcards,
   smartScanPdfForFlashcards,
   definitionSearchInPdfWithAI,
+  extractAllDiagramsFromPdfWithAI,
   GeneratedFlashcard,
   PdfGeneratedFlashcard,
 } from "../services/llm";
@@ -24,12 +34,13 @@ import {
 } from "../services/pdf";
 
 import { 
-  Sparkles, Globe, Camera, Plus, Play, Trash, X, Zap, Image as ImageIcon, ImagePlus, AlertTriangle, FileText, Search, SlidersHorizontal
+  Sparkles, Globe, Camera, Plus, Play, Trash, X, Zap, Image as ImageIcon, ImagePlus, AlertTriangle, FileText, Search, SlidersHorizontal, Shapes, Edit3
 } from "lucide-react";
 
 import EmojiPicker from "../components/EmojiPicker";
 import { PdfViewer, PdfSnippet } from "../components/PDFViewer";
 import StatusBanner, { StatusVariant } from "../components/StatusBanner";
+import DiagramCardModal from "./diagrams/DiagramCardModal";
 import { emitToast } from "../services/notificationService";
 
 const DRAFT_STORAGE_KEY = "oxide_deck_flashcard_creation_draft";
@@ -167,7 +178,13 @@ export default function CreateFlashcard({ currentNav, onSidebarRefresh, onUnsave
 
   const [newDeckName, setNewDeckName] = useState("");
 
+  const [newDeckType, setNewDeckType] = useState<DeckType>("standard");
+
   const [newDeckIcon, setNewDeckIcon] = useState("🎴");
+
+  const [isExtractingPdfDiagrams, setIsExtractingPdfDiagrams] = useState(false);
+  const pdfDiagramAbortRef = useRef<AbortController | null>(null);
+  const [editingExtractedDiagramIdx, setEditingExtractedDiagramIdx] = useState<number | null>(null);
 
 
 
@@ -336,9 +353,11 @@ export default function CreateFlashcard({ currentNav, onSidebarRefresh, onUnsave
     emitToast("Draft Cleared", "Unsaved draft inputs have been cleared.", "info");
   };
 
-  const openCreateDeckModal = () => {
+  const openCreateDeckModal = (preferredType?: DeckType | React.MouseEvent) => {
+    const typeVal: DeckType = preferredType === "diagram" ? "diagram" : "standard";
     setNewDeckName("");
-    setNewDeckIcon("🎴");
+    setNewDeckType(typeVal);
+    setNewDeckIcon(typeVal === "diagram" ? "📐" : "🎴");
     setNewDeckDesc("");
     if (folders.length > 0) {
       setNewDeckFolderId(folders[0].id);
@@ -364,7 +383,13 @@ export default function CreateFlashcard({ currentNav, onSidebarRefresh, onUnsave
 
     try {
       const folderIdVal = newDeckFolderId === "none" || !newDeckFolderId ? null : newDeckFolderId;
-      const created = await createDeck(newDeckName.trim(), folderIdVal, newDeckIcon, newDeckDesc.trim());
+      const created = await createDeck(
+        newDeckName.trim(),
+        folderIdVal,
+        newDeckIcon,
+        newDeckDesc.trim(),
+        newDeckType
+      );
       const d = await getDecks();
       setDecks(d);
       setSelectedDeckId(created.id);
@@ -535,13 +560,13 @@ export default function CreateFlashcard({ currentNav, onSidebarRefresh, onUnsave
 
       if (!extracted.hasSelectableText || !extracted.fullText.trim()) {
         showStatus(
-          "This PDF does not appear to contain selectable text. For scanned pages, please use Camera / Image Scan instead.",
+          "This PDF has no selectable text (scanned pages). Text scan is disabled, but you can still click 'Extract All Diagrams From PDF' using Vision AI!",
           "warning",
         );
         return;
       }
 
-      showStatus("PDF loaded successfully. You can scan the whole document or select a region to scan.", "success", 3000);
+      showStatus("PDF loaded successfully. Extract definitions, run Smart Scan, or extract all diagrams in the PDF.", "success", 3500);
     } catch (err: any) {
       console.error(err);
       showStatus("Failed to load PDF: " + (err.message || err), "error");
@@ -661,6 +686,80 @@ export default function CreateFlashcard({ currentNav, onSidebarRefresh, onUnsave
     } finally {
       setLoading(false);
     }
+  };
+
+  const handleExtractAllPdfDiagrams = async () => {
+    if (!pdfFileData || !pdfExtraction || loading) return;
+
+    const controller = new AbortController();
+    pdfDiagramAbortRef.current = controller;
+
+    try {
+      setLoading(true);
+      setIsExtractingPdfDiagrams(true);
+      showStatus("Vision AI is scanning PDF pages to extract all diagrams and their labels...", "info");
+
+      const diagrams = await extractAllDiagramsFromPdfWithAI(
+        pdfFileData,
+        pdfExtraction,
+        {
+          customInstructions: pdfCustomInstructions,
+          signal: controller.signal,
+          onProgress: (_page, _total, _found, message) => {
+            showStatus(message, "info");
+          },
+        }
+      );
+
+      if (diagrams.length === 0) {
+        showStatus(
+          controller.signal.aborted
+            ? "Diagram scan stopped before any diagrams were found."
+            : "No diagrams or figures were found in this PDF document.",
+          "warning"
+        );
+        return;
+      }
+
+      setPdfSourceCards(diagrams);
+      mergePdfHighlightState(diagrams);
+      setExtractedCards(diagrams);
+      setSelectedCardIndexes(buildSelectedCardMap(diagrams));
+
+      // Auto-select an existing Diagram Deck if currently targeting a standard deck and one exists
+      const currentDeck = decks.find((d) => d.id === selectedDeckId);
+      if (currentDeck?.deck_type !== "diagram") {
+        const firstDiagramDeck = decks.find((d) => d.deck_type === "diagram");
+        if (firstDiagramDeck) {
+          setSelectedDeckId(firstDiagramDeck.id);
+        }
+      }
+
+      const stoppedNote = controller.signal.aborted ? " (stopped early)" : "";
+      showStatus(
+        `Extracted ${diagrams.length} diagram(s) with detected labels from the PDF${stoppedNote}! Review below.`,
+        "success"
+      );
+      emitToast(
+        "Diagrams Extracted",
+        `Found ${diagrams.length} diagram(s) in "${pdfFileName}".`,
+        "success"
+      );
+    } catch (e: any) {
+      console.error(e);
+      showStatus(
+        e.message || "Failed to extract diagrams from PDF. Ensure a Vision AI model is configured in Settings.",
+        "error"
+      );
+    } finally {
+      setIsExtractingPdfDiagrams(false);
+      pdfDiagramAbortRef.current = null;
+      setLoading(false);
+    }
+  };
+
+  const handleStopPdfDiagramScan = () => {
+    pdfDiagramAbortRef.current?.abort();
   };
 
   const handleScanPdfSelection = async (selectedText: string, pageNumber: number) => {
@@ -989,7 +1088,8 @@ export default function CreateFlashcard({ currentNav, onSidebarRefresh, onUnsave
           card.tags || "",
           card.image_url || card.front_image_url || null,
           card.front_image_url || null,
-          card.back_image_url || null
+          card.back_image_url || null,
+          card.diagram_data || null
         );
       }
 
@@ -1571,6 +1671,31 @@ export default function CreateFlashcard({ currentNav, onSidebarRefresh, onUnsave
                   >
                     <Zap size={16} /> Smart Scan (2-Step AI)
                   </button>
+
+                  <button
+                    className="notion-btn"
+                    type="button"
+                    onClick={handleExtractAllPdfDiagrams}
+                    disabled={loading || !pdfFileData || !pdfExtraction}
+                    style={{
+                      background: "linear-gradient(135deg, #0ea5e9, #2563eb)",
+                      color: "#fff",
+                    }}
+                    title="Scan all pages of this PDF to locate, crop, and auto-label every diagram"
+                  >
+                    <Shapes size={16} /> Get All Diagrams in PDF
+                  </button>
+
+                  {isExtractingPdfDiagrams && (
+                    <button
+                      className="notion-btn secondary"
+                      type="button"
+                      onClick={handleStopPdfDiagramScan}
+                      style={{ color: "var(--danger-color)", borderColor: "var(--danger-color)" }}
+                    >
+                      <X size={15} /> Stop Scan (Keep Found)
+                    </button>
+                  )}
                 </div>
               </div>
 
@@ -1946,6 +2071,42 @@ export default function CreateFlashcard({ currentNav, onSidebarRefresh, onUnsave
 
 
 
+            {/* Helpful Suggestion if Extracted Cards Include Diagrams and Selected Deck is Standard */}
+            {extractedCards.some((c) => Boolean(c.diagram_data || c.back_image_url)) &&
+              selectedDeckId &&
+              decks.find((d) => d.id === selectedDeckId)?.deck_type !== "diagram" && (
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: "12px",
+                    padding: "12px 16px",
+                    backgroundColor: "rgba(35, 131, 226, 0.08)",
+                    border: "1px solid var(--accent-color)",
+                    borderRadius: "8px",
+                    fontSize: "0.86rem",
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                    <Shapes size={18} color="var(--accent-color)" style={{ flexShrink: 0 }} />
+                    <span>
+                      <strong>Tip for Diagrams:</strong> Save extracted diagrams to a{" "}
+                      <strong>Diagram Deck</strong> so they appear in the <strong>Diagrams</strong> memorisation tab with masked labels & AI drawing checks!
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className="notion-btn"
+                    style={{ padding: "5px 12px", fontSize: "0.8rem", whiteSpace: "nowrap" }}
+                    onClick={() => openCreateDeckModal("diagram")}
+                  >
+                    <Plus size={14} /> Create Diagram Deck
+                  </button>
+                </div>
+              )}
+
             <div className="generated-cards-list">
 
               {extractedCards.map((card, idx) => {
@@ -2034,16 +2195,33 @@ export default function CreateFlashcard({ currentNav, onSidebarRefresh, onUnsave
 
                     {/* Attached WebP Diagram Image Preview */}
                     {card.back_image_url && (
-                      <div style={{ display: "flex", alignItems: "center", gap: "10px", padding: "8px 12px", borderRadius: "6px", border: "1px solid var(--accent-color)", backgroundColor: "var(--bg-primary)" }}>
-                        <img 
-                          src={card.back_image_url} 
-                          alt="Diagram Graphic" 
-                          style={{ maxWidth: "140px", maxHeight: "90px", objectFit: "contain", borderRadius: "4px", border: "1px solid var(--border-color)", backgroundColor: "#fff" }} 
-                        />
-                        <div style={{ display: "flex", flexDirection: "column" }}>
-                          <span style={{ fontSize: "0.78rem", fontWeight: 700, color: "var(--accent-color)" }}>📷 Extracted WebP Diagram Picture Attached (Back Face Only)</span>
-                          <span style={{ fontSize: "0.72rem", color: "var(--text-muted)" }}>Will display exclusively on Back face of flashcard during study & revision</span>
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px", padding: "8px 12px", borderRadius: "6px", border: "1px solid var(--accent-color)", backgroundColor: "var(--bg-primary)", flexWrap: "wrap" }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+                          <img 
+                            src={card.back_image_url} 
+                            alt="Diagram Graphic" 
+                            style={{ maxWidth: "140px", maxHeight: "90px", objectFit: "contain", borderRadius: "4px", border: "1px solid var(--border-color)", backgroundColor: "#fff" }} 
+                          />
+                          <div style={{ display: "flex", flexDirection: "column", gap: "2px" }}>
+                            <span style={{ fontSize: "0.78rem", fontWeight: 700, color: "var(--accent-color)" }}>
+                              📐 Extracted Diagram Image Attached
+                            </span>
+                            <span style={{ fontSize: "0.73rem", color: "var(--text-secondary)" }}>
+                              {parseDiagramData(card.diagram_data).labels.length > 0
+                                ? `🏷️ ${parseDiagramData(card.diagram_data).labels.length} label(s) detected & masked for memorisation`
+                                : "Click 'Edit Labels' to add or auto-detect masked labels"}
+                            </span>
+                          </div>
                         </div>
+
+                        <button
+                          type="button"
+                          className="notion-btn secondary"
+                          style={{ padding: "5px 10px", fontSize: "0.76rem" }}
+                          onClick={() => setEditingExtractedDiagramIdx(idx)}
+                        >
+                          <Edit3 size={13} /> Edit Labels / Masks
+                        </button>
                       </div>
                     )}
 
@@ -2104,6 +2282,60 @@ export default function CreateFlashcard({ currentNav, onSidebarRefresh, onUnsave
             <form onSubmit={handleCreateNewDeck}>
 
               <div className="notion-modal-content">
+
+                <div className="notion-input-group">
+                  <label>Deck Type</label>
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px" }}>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setNewDeckType("standard");
+                        if (newDeckIcon === "📐") setNewDeckIcon("🎴");
+                      }}
+                      style={{
+                        padding: "9px 12px",
+                        borderRadius: "8px",
+                        border:
+                          newDeckType === "standard"
+                            ? "2px solid var(--accent-color)"
+                            : "1px solid var(--border-color)",
+                        backgroundColor:
+                          newDeckType === "standard" ? "var(--accent-light)" : "var(--bg-secondary)",
+                        color: "var(--text-primary)",
+                        cursor: "pointer",
+                        textAlign: "left",
+                        fontSize: "0.84rem",
+                        fontWeight: 700,
+                      }}
+                    >
+                      🎴 Standard Deck
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setNewDeckType("diagram");
+                        if (newDeckIcon === "🎴") setNewDeckIcon("📐");
+                      }}
+                      style={{
+                        padding: "9px 12px",
+                        borderRadius: "8px",
+                        border:
+                          newDeckType === "diagram"
+                            ? "2px solid var(--accent-color)"
+                            : "1px solid var(--border-color)",
+                        backgroundColor:
+                          newDeckType === "diagram" ? "var(--accent-light)" : "var(--bg-secondary)",
+                        color: "var(--text-primary)",
+                        cursor: "pointer",
+                        textAlign: "left",
+                        fontSize: "0.84rem",
+                        fontWeight: 700,
+                      }}
+                    >
+                      📐 Diagram Deck
+                    </button>
+                  </div>
+                </div>
 
                 <div className="notion-input-group">
 
@@ -2242,6 +2474,33 @@ export default function CreateFlashcard({ currentNav, onSidebarRefresh, onUnsave
           </div>
         </div>
       )}
+
+      {/* Modal to Edit Extracted PDF Diagram Labels & Mask Boxes before Import */}
+      <DiagramCardModal
+        editingCard={
+          editingExtractedDiagramIdx !== null ? extractedCards[editingExtractedDiagramIdx] || null : null
+        }
+        isOpen={editingExtractedDiagramIdx !== null}
+        onClose={() => setEditingExtractedDiagramIdx(null)}
+        onSave={(front, back, tags, frontImg, backImg, diagramData) => {
+          if (editingExtractedDiagramIdx === null) return;
+          setExtractedCards((prev) => {
+            const next = [...prev];
+            next[editingExtractedDiagramIdx] = {
+              ...next[editingExtractedDiagramIdx],
+              front,
+              back,
+              tags,
+              front_image_url: frontImg || undefined,
+              back_image_url: backImg || undefined,
+              diagram_data: diagramData,
+            };
+            return next;
+          });
+          setEditingExtractedDiagramIdx(null);
+        }}
+        onShowBanner={(msg, variant) => showStatus(msg, variant, 3000)}
+      />
 
     </>
 

@@ -1,5 +1,6 @@
-import type { TestQuestionType } from './db';
-import { convertToWebP } from '../utils/image';
+import type { TestQuestionType, DiagramLabel } from './db';
+import { serializeDiagramData } from './db';
+import { convertToWebP, cropWebPImageWithPadding, resolveImageToBase64 } from '../utils/image';
 
 export interface AIConfig {
   provider: 'gemini' | 'groq' | 'local';
@@ -43,6 +44,7 @@ export interface GeneratedFlashcard {
   image_url?: string;
   front_image_url?: string;
   back_image_url?: string;
+  diagram_data?: string | null;
 }
 
 export interface PdfGeneratedFlashcard extends GeneratedFlashcard {
@@ -140,7 +142,15 @@ export function saveLearningPersonalities(personalities: LearningPersonality[]):
   localStorage.setItem('oxide_deck_learning_personalities', JSON.stringify(cleanPersonalities));
 }
 
-async function callLLM(task: LLMTask, prompt: string, systemPrompt: string, imageBase64?: string, imageMimeType?: string, signal?: AbortSignal): Promise<string> {
+async function callLLM(
+  task: LLMTask,
+  prompt: string,
+  systemPrompt: string,
+  imageBase64?: string,
+  imageMimeType?: string,
+  signal?: AbortSignal,
+  additionalImages?: { base64: string; mimeType: string }[]
+): Promise<string> {
   const config = getAIConfig();
   const taskConfig = getTaskAIConfig(task);
 
@@ -163,6 +173,18 @@ async function callLLM(task: LLMTask, prompt: string, systemPrompt: string, imag
     ? `${systemPrompt}\n\nAdditional Instructions & Guidelines:\n${promptAddition}`
     : systemPrompt;
 
+  const allImages: { base64: string; mimeType: string }[] = [];
+  if (imageBase64 && imageMimeType) {
+    allImages.push({ base64: imageBase64, mimeType: imageMimeType });
+  }
+  if (additionalImages && additionalImages.length > 0) {
+    for (const img of additionalImages) {
+      if (img.base64 && img.mimeType) {
+        allImages.push(img);
+      }
+    }
+  }
+
   if (provider === 'gemini') {
     if (!config.geminiKey) {
       throw new Error("Gemini API key is not configured in Settings.");
@@ -171,11 +193,11 @@ async function callLLM(task: LLMTask, prompt: string, systemPrompt: string, imag
 
     const parts: any[] = [{ text: `${effectiveSystemPrompt}\n\nUser request:\n${prompt}` }];
 
-    if (imageBase64 && imageMimeType) {
+    for (const img of allImages) {
       parts.push({
         inlineData: {
-          mimeType: imageMimeType,
-          data: imageBase64
+          mimeType: img.mimeType,
+          data: img.base64
         }
       });
     }
@@ -218,13 +240,13 @@ async function callLLM(task: LLMTask, prompt: string, systemPrompt: string, imag
     };
 
     let userContent: any = prompt;
-    if (imageBase64 && imageMimeType) {
+    if (allImages.length > 0) {
       userContent = [
         { type: 'text', text: prompt },
-        {
+        ...allImages.map((img) => ({
           type: 'image_url',
-          image_url: { url: `data:${imageMimeType};base64,${imageBase64}` }
-        }
+          image_url: { url: `data:${img.mimeType};base64,${img.base64}` }
+        }))
       ];
     }
 
@@ -271,13 +293,13 @@ async function callLLM(task: LLMTask, prompt: string, systemPrompt: string, imag
     };
 
     let userContent: any = prompt;
-    if (imageBase64 && imageMimeType) {
+    if (allImages.length > 0) {
       userContent = [
         { type: 'text', text: prompt },
-        {
+        ...allImages.map((img) => ({
           type: 'image_url',
-          image_url: { url: `data:${imageMimeType};base64,${imageBase64}` }
-        }
+          image_url: { url: `data:${img.mimeType};base64,${img.base64}` }
+        }))
       ];
     }
 
@@ -505,7 +527,6 @@ export async function definitionSearchInPdfWithAI(
   pdfExtraction: { pageCount: number; pages: { pageNumber: number; text: string }[] }
 ): Promise<PdfGeneratedFlashcard & { front_image_url?: string; back_image_url?: string }> {
   const { renderPdfPageToImage } = await import("./pdf");
-  const { cropWebPImage } = await import("../utils/image");
 
   // Step 1: Find best matching target page matching prompt keywords or explicit page
   let targetPageNumber = 1;
@@ -587,9 +608,18 @@ Format:
 
   // Crop the actual picture/diagram image using AI bounding box if returned
   let croppedDiagramWebP: string | null = null;
+  let detectedDiagramData: string | null = null;
   if (Array.isArray(parsed.box_2d) && parsed.box_2d.length === 4) {
     try {
-      croppedDiagramWebP = await cropWebPImage(pageImageWebP, parsed.box_2d, 0.90);
+      croppedDiagramWebP = await cropWebPImageWithPadding(pageImageWebP, parsed.box_2d as [number, number, number, number], 16, 0.90);
+      try {
+        const labelInfo = await detectDiagramLabelsWithAI(croppedDiagramWebP, "image/webp");
+        if (labelInfo.labels.length > 0) {
+          detectedDiagramData = serializeDiagramData({ labels: labelInfo.labels });
+        }
+      } catch (lblErr) {
+        console.warn("Optional label detection on searched PDF diagram skipped:", lblErr);
+      }
     } catch (e) {
       console.warn("Failed to crop diagram with box_2d:", e);
     }
@@ -601,11 +631,12 @@ Format:
   return {
     front: frontText,
     back: backText,
-    tags: parsed.tags || "definition, pdf",
+    tags: parsed.tags || (croppedDiagramWebP ? "diagram, pdf" : "definition, pdf"),
     sourceTerm: parsed.sourceTerm?.trim() || frontText,
     sourcePage: targetPageNumber,
     sourceMode: "document",
     ...(croppedDiagramWebP ? { back_image_url: croppedDiagramWebP } : {}),
+    ...(detectedDiagramData ? { diagram_data: detectedDiagramData } : {}),
   };
 }
 
@@ -1438,4 +1469,449 @@ Rules:
     console.error("Failed svgToWebP conversion:", err);
     throw new Error("Failed to process diagram image into WebP format.");
   }
+}
+
+// ============================================================================
+// DIAGRAM DETECTION, PDF EXTRACTION & DRAWING EVALUATION
+// ============================================================================
+
+export interface DetectedDiagramInfo {
+  title: string;
+  description: string;
+  labels: DiagramLabel[];
+}
+
+function normalizeBox2d(raw: any): [number, number, number, number] | null {
+  if (!Array.isArray(raw) || raw.length !== 4) return null;
+  const nums = raw.map((v) => Number(v));
+  if (nums.some((n) => !Number.isFinite(n))) return null;
+
+  let [ymin, xmin, ymax, xmax] = nums;
+  // Auto-scale 0..1 normalized floats
+  if (ymax <= 1 && xmax <= 1 && ymin >= 0 && xmin >= 0 && (ymax > 0 || xmax > 0)) {
+    ymin *= 1000;
+    xmin *= 1000;
+    ymax *= 1000;
+    xmax *= 1000;
+  } else if (ymax <= 100 && xmax <= 100 && (ymax > 1 || xmax > 1)) {
+    // Auto-scale 0..100 percentages ONLY if all coords look like 0..100 percentages and none exceed 100
+    // Wait: a label near the top-left of a 0..1000 image can also have ymax<=100 && xmax<=100!
+    // So do NOT blindly multiply small boxes in the top-left corner; keep 0..1000 explicit in prompt.
+  }
+
+  if (ymin > ymax) [ymin, ymax] = [ymax, ymin];
+  if (xmin > xmax) [xmin, xmax] = [xmax, xmin];
+
+  ymin = Math.max(0, Math.min(995, Math.round(ymin)));
+  xmin = Math.max(0, Math.min(995, Math.round(xmin)));
+  ymax = Math.max(ymin + 12, Math.min(1000, Math.round(ymax)));
+  xmax = Math.max(xmin + 16, Math.min(1000, Math.round(xmax)));
+
+  return [ymin, xmin, ymax, xmax];
+}
+
+function parseJsonObjectLoose(responseText: string): any {
+  const cleaned = cleanJson(responseText);
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    const match = cleaned.match(/\{[\s\S]*\}/);
+    if (match) {
+      return JSON.parse(match[0]);
+    }
+    throw new Error("AI response was not valid JSON.");
+  }
+}
+
+function parseJsonArrayLoose(responseText: string): any[] {
+  const cleaned = cleanJson(responseText);
+  try {
+    const parsed = JSON.parse(cleaned);
+    if (Array.isArray(parsed)) return parsed;
+    if (parsed && typeof parsed === "object" && Array.isArray(parsed.diagrams)) {
+      return parsed.diagrams;
+    }
+  } catch {
+    // Try extracting the outermost [...] array if model wrapped output in text
+    const arrMatch = cleaned.match(/\[[\s\S]*\]/);
+    if (arrMatch) {
+      const parsed = JSON.parse(arrMatch[0]);
+      if (Array.isArray(parsed)) return parsed;
+    }
+  }
+  return [];
+}
+
+/**
+ * Inspects a single diagram image and detects its title, summary description, and all text labels
+ * with normalized 0..1000 bounding boxes [ymin, xmin, ymax, xmax] tightly covering each label's text.
+ */
+export async function detectDiagramLabelsWithAI(
+  imageSource: string,
+  explicitMimeType?: string,
+  signal?: AbortSignal
+): Promise<DetectedDiagramInfo> {
+  let base64 = imageSource;
+  let mimeType = explicitMimeType || "image/webp";
+
+  if (imageSource.startsWith("data:") || imageSource.startsWith("media://") || imageSource.startsWith("http") || imageSource.startsWith("asset:")) {
+    const resolved = await resolveImageToBase64(imageSource);
+    base64 = resolved.base64;
+    mimeType = resolved.mimeType;
+  }
+
+  const systemPrompt = `You are an expert educational vision AI specialized in scientific, anatomical, engineering, and academic diagrams.
+Analyze the provided diagram image:
+1. Determine a clear, concise "title" for the diagram.
+2. Write a 1-2 sentence educational "description" summarizing what the diagram illustrates.
+3. Identify every distinct text callout / part label visible on the diagram (exclude the main figure title/caption if possible, focusing on the labeled parts, arrows, organs, components, axes, or stages).
+4. For each label, provide:
+   - "text": Exact text of the label as written on the diagram.
+   - "box_2d": [ymin, xmin, ymax, xmax] using integer coordinates on a 0 to 1000 scale (where [0,0] is top-left and [1000,1000] is bottom-right), tightly covering ONLY the text characters of that label so masking that box hides the word(s) cleanly without hiding the main drawing!
+
+Output ONLY a valid JSON object (no markdown fences):
+{
+  "title": "Diagram Title",
+  "description": "Concise explanation of the diagram and its components.",
+  "labels": [
+    { "text": "Label Name", "box_2d": [ymin, xmin, ymax, xmax] }
+  ]
+}`;
+
+  const prompt = "Detect the diagram title, summary description, and all text labels with their 0..1000 [ymin, xmin, ymax, xmax] bounding boxes.";
+  const responseText = await callLLM("scan", prompt, systemPrompt, base64, mimeType, signal);
+  const parsed = parseJsonObjectLoose(responseText);
+
+  const rawLabels = Array.isArray(parsed?.labels) ? parsed.labels : [];
+  const labels: DiagramLabel[] = rawLabels
+    .filter((l: any) => l && typeof l.text === "string" && l.text.trim().length > 0)
+    .map((l: any, idx: number) => ({
+      id: `lbl-${Date.now()}-${idx + 1}`,
+      number: idx + 1,
+      text: l.text.trim(),
+      box_2d: normalizeBox2d(l.box_2d),
+    }));
+
+  return {
+    title: typeof parsed?.title === "string" && parsed.title.trim() ? parsed.title.trim() : "Diagram",
+    description:
+      typeof parsed?.description === "string" && parsed.description.trim()
+        ? parsed.description.trim()
+        : labels.length > 0
+        ? `Key labels: ${labels.map((l) => l.text).join(", ")}`
+        : "Visual study diagram",
+    labels,
+  };
+}
+
+export interface ExtractPdfDiagramsOptions {
+  customInstructions?: string;
+  startPage?: number;
+  endPage?: number;
+  signal?: AbortSignal;
+  onProgress?: (currentPage: number, totalPages: number, foundSoFar: number, message: string) => void;
+}
+
+/**
+ * Scans pages of a PDF document using Vision AI, crops every educational diagram/figure/chart
+ * into a standalone WebP image, detects each diagram's labels & mask boxes, and returns ready-to-import cards.
+ */
+export async function extractAllDiagramsFromPdfWithAI(
+  pdfArrayBuffer: ArrayBuffer | ArrayBufferLike | Uint8Array,
+  pdfExtraction?: { pageCount: number; pages: { pageNumber: number; text: string }[] } | null,
+  options?: ExtractPdfDiagramsOptions
+): Promise<PdfGeneratedFlashcard[]> {
+  const { openPdfRenderer } = await import("./pdf");
+  const renderer = await openPdfRenderer(pdfArrayBuffer);
+  const totalPages = renderer.pageCount;
+  const startP = Math.max(1, Math.min(totalPages, options?.startPage || 1));
+  const endP = Math.max(startP, Math.min(totalPages, options?.endPage || totalPages));
+
+  const results: PdfGeneratedFlashcard[] = [];
+  let lastApiError: Error | null = null;
+  let successfulPageCalls = 0;
+
+  const customNote = options?.customInstructions?.trim()
+    ? `\nUser guidance: ${options.customInstructions.trim()}`
+    : "";
+
+  const pageDetectSystemPrompt = `You are an expert academic document analyzer with computer vision.
+Examine this PDF page image and identify ALL distinct educational diagrams, figures, charts, graphs, anatomical illustrations, circuits, chemical structures, or visual schemas on the page.
+Rules:
+- Ignore plain paragraphs of text, tables that are purely text, page headers/footers, decorative borders, and tiny company/school logos.
+- If there are NO diagrams or visual figures on this page, output an empty JSON array: []
+- For each diagram on the page, return its bounding box "box_2d": [ymin, xmin, ymax, xmax] in 0..1000 integer coordinates encompassing the entire diagram AND its callout labels (exclude long paragraph captions underneath if possible).${customNote}
+
+Output ONLY a JSON array (no markdown fences):
+[
+  {
+    "title": "Descriptive title of the diagram (e.g. Structure of a Nephron)",
+    "description": "1-2 sentence explanation of what this diagram shows",
+    "tags": "diagram, pdf",
+    "box_2d": [ymin, xmin, ymax, xmax]
+  }
+]`;
+
+  try {
+    for (let pageNum = startP; pageNum <= endP; pageNum++) {
+      if (options?.signal?.aborted) {
+        break;
+      }
+
+      options?.onProgress?.(
+        pageNum,
+        endP,
+        results.length,
+        `Scanning page ${pageNum} of ${endP} for diagrams (${results.length} found so far)...`
+      );
+
+      const pageImageWebP = await renderer.renderPageToWebP(pageNum, 2.0);
+      if (options?.signal?.aborted) break;
+
+      const pageBase64 = pageImageWebP.replace(/^data:image\/[a-z]+;base64,/, "");
+      const pageText = pdfExtraction?.pages.find((p) => p.pageNumber === pageNum)?.text || "";
+
+      let detectedOnPage: any[] = [];
+      try {
+        const resp = await callLLM(
+          "scan",
+          `Page ${pageNum} of ${totalPages}.${pageText ? `\nPage text context (for reference):\n${pageText.slice(0, 2500)}` : ""}`,
+          pageDetectSystemPrompt,
+          pageBase64,
+          "image/webp",
+          options?.signal
+        );
+        successfulPageCalls++;
+        detectedOnPage = parseJsonArrayLoose(resp);
+      } catch (err: any) {
+        if (err?.name === "AbortError" || options?.signal?.aborted) break;
+        const msg = err?.message || String(err);
+        // Immediately fail fast on configuration / authentication / non-vision model errors
+        if (
+          msg.includes("not configured") ||
+          msg.includes("401") ||
+          msg.includes("403") ||
+          msg.toLowerCase().includes("image_url") ||
+          msg.toLowerCase().includes("vision") ||
+          msg.toLowerCase().includes("multimodal")
+        ) {
+          throw err;
+        }
+        lastApiError = err instanceof Error ? err : new Error(msg);
+        console.warn(`Diagram scan skipped/failed on page ${pageNum}:`, err);
+        continue;
+      }
+
+      for (const item of detectedOnPage) {
+        if (options?.signal?.aborted) break;
+        const box = normalizeBox2d(item?.box_2d);
+        if (!box) continue;
+
+        // Reject implausibly tiny boxes (< 4% width or height)
+        if (box[2] - box[0] < 40 || box[3] - box[1] < 40) continue;
+
+        try {
+          const croppedWebP = await cropWebPImageWithPadding(pageImageWebP, box, 16, 0.90);
+          let title =
+            typeof item.title === "string" && item.title.trim()
+              ? item.title.trim()
+              : `Diagram (Page ${pageNum})`;
+          let description =
+            typeof item.description === "string" && item.description.trim()
+              ? item.description.trim()
+              : "Extracted PDF diagram";
+          let diagramDataJson: string | null = null;
+
+          // Detect precise label mask boxes inside the cropped diagram image
+          try {
+            options?.onProgress?.(
+              pageNum,
+              endP,
+              results.length,
+              `Detecting labels inside "${title}" (Page ${pageNum}/${endP})...`
+            );
+            const labelInfo = await detectDiagramLabelsWithAI(
+              croppedWebP,
+              "image/webp",
+              options?.signal
+            );
+            if (labelInfo.labels.length > 0) {
+              diagramDataJson = serializeDiagramData({ labels: labelInfo.labels });
+            }
+            if ((!item.title || item.title === "Diagram") && labelInfo.title) {
+              title = labelInfo.title;
+            }
+            if (!item.description && labelInfo.description) {
+              description = labelInfo.description;
+            }
+          } catch (labelErr: any) {
+            if (labelErr?.name === "AbortError" || options?.signal?.aborted) break;
+            console.warn(
+              "Label detection on cropped PDF diagram failed, saving diagram image anyway:",
+              labelErr
+            );
+          }
+
+          results.push({
+            front: title,
+            back: description,
+            tags: item.tags || "diagram, pdf",
+            sourceTerm: title,
+            sourcePage: pageNum,
+            sourceMode: "document",
+            back_image_url: croppedWebP,
+            diagram_data: diagramDataJson,
+          });
+        } catch (cropErr) {
+          console.warn("Failed to crop detected PDF diagram:", cropErr);
+        }
+      }
+    }
+  } finally {
+    await renderer.destroy();
+  }
+
+  if (successfulPageCalls === 0 && lastApiError) {
+    throw lastApiError;
+  }
+
+  return results;
+}
+
+export interface DiagramLabelCheckItem {
+  number: number;
+  expected: string;
+  userTyped: string;
+  isMatch: boolean;
+  comment?: string;
+}
+
+export interface DiagramEvaluationResult {
+  overallScore: number;
+  drawingScore: number;
+  labelsScore: number;
+  isCorrect: boolean;
+  feedback: string;
+  strengths: string[];
+  missingOrIncorrect: string[];
+  labelResults: DiagramLabelCheckItem[];
+}
+
+/**
+ * Uses multimodal Vision AI to evaluate a student's drawn/photographed diagram + re-entered labels
+ * against the reference diagram image and canonical label list.
+ */
+export async function evaluateDrawnDiagramWithAI(params: {
+  diagramTitle: string;
+  referenceDescription: string;
+  referenceImageUrl: string;
+  userDrawingDataUrl: string;
+  expectedLabels: DiagramLabel[];
+  userEnteredLabels: Record<number, string>;
+  signal?: AbortSignal;
+}): Promise<DiagramEvaluationResult> {
+  const refImg = await resolveImageToBase64(params.referenceImageUrl);
+  const userImg = await resolveImageToBase64(params.userDrawingDataUrl);
+
+  const labelComparisonList = params.expectedLabels.map((lbl) => ({
+    number: lbl.number,
+    expected: lbl.text,
+    studentTyped: (params.userEnteredLabels[lbl.number] || "").trim(),
+  }));
+
+  const systemPrompt = `You are a supportive yet rigorous educational AI examiner grading a student's recalled diagram from memory.
+You are given TWO images:
+- IMAGE 1: The official REFERENCE DIAGRAM for "${params.diagramTitle}".
+- IMAGE 2: The STUDENT'S DRAWN DIAGRAM (either sketched on a digital canvas or photographed on paper).
+
+ Evaluate:
+1. "drawingScore" (0 to 100): Does the student's sketch capture the key components, structural layout, connections/arrows, and relative positions shown in the reference diagram? Do NOT penalize rough artistic handwriting or imperfect freehand lines—reward conceptual & structural accuracy!
+2. "labelsScore" (0 to 100): Evaluate the student's re-entered label names (and any labels written directly on their drawing) against the expected labels. Accept minor spelling variations or standard scientific synonyms.
+3. "overallScore" (0 to 100): Weighted overall mastery score (if expected labels exist: ~60% drawing structure + ~40% labels; if no expected labels list was provided: 100% drawing + any labels visible in the image).
+4. Set "isCorrect": true if overallScore >= 75, else false.
+
+Output ONLY a valid JSON object (no markdown fences):
+{
+  "overallScore": 85,
+  "drawingScore": 82,
+  "labelsScore": 90,
+  "isCorrect": true,
+  "feedback": "2-3 encouraging, specific sentences summarizing how well they drew and labeled the diagram.",
+  "strengths": ["Specific structural part or connection drawn accurately"],
+  "missingOrIncorrect": ["Specific missing component, arrow direction, or mislabeled part to fix next time"],
+  "labelResults": [
+    {
+      "number": 1,
+      "expected": "Expected Label",
+      "userTyped": "Student Typed Label",
+      "isMatch": true,
+      "comment": "Brief note if wrong or synonym"
+    }
+  ]
+}`;
+
+  const prompt = `Diagram Title: "${params.diagramTitle}"
+Reference Notes: "${params.referenceDescription}"
+Expected Labels vs Student's Re-entered Labels:
+${labelComparisonList.length > 0 ? JSON.stringify(labelComparisonList, null, 2) : "(No pre-indexed label list — inspect labels visible on Image 1 vs Image 2)"}
+
+Compare IMAGE 1 (Reference) and IMAGE 2 (Student Drawing) and return the JSON evaluation.`;
+
+  const responseText = await callLLM(
+    "validate",
+    prompt,
+    systemPrompt,
+    refImg.base64,
+    refImg.mimeType,
+    params.signal,
+    [userImg]
+  );
+
+  const parsed = parseJsonObjectLoose(responseText);
+  const clamp = (v: any, fallback: number) =>
+    typeof v === "number" && Number.isFinite(v) ? Math.max(0, Math.min(100, Math.round(v))) : fallback;
+
+  const drawingScore = clamp(parsed?.drawingScore, 70);
+  const labelsScore = clamp(parsed?.labelsScore, drawingScore);
+  const overallScore = clamp(
+    parsed?.overallScore,
+    params.expectedLabels.length > 0 ? Math.round(drawingScore * 0.6 + labelsScore * 0.4) : drawingScore
+  );
+
+  const labelResults: DiagramLabelCheckItem[] = params.expectedLabels.map((lbl) => {
+    const aiItem = Array.isArray(parsed?.labelResults)
+      ? parsed.labelResults.find((r: any) => Number(r?.number) === lbl.number)
+      : null;
+    const typed = (params.userEnteredLabels[lbl.number] || "").trim();
+    const simpleMatch =
+      typed.length > 0 &&
+      typed.toLowerCase().replace(/[^a-z0-9]/g, "") ===
+        lbl.text.toLowerCase().replace(/[^a-z0-9]/g, "");
+
+    return {
+      number: lbl.number,
+      expected: lbl.text,
+      userTyped: typed,
+      isMatch: typeof aiItem?.isMatch === "boolean" ? aiItem.isMatch : simpleMatch,
+      comment: typeof aiItem?.comment === "string" ? aiItem.comment : undefined,
+    };
+  });
+
+  return {
+    overallScore,
+    drawingScore,
+    labelsScore,
+    isCorrect: typeof parsed?.isCorrect === "boolean" ? parsed.isCorrect : overallScore >= 75,
+    feedback:
+      typeof parsed?.feedback === "string" && parsed.feedback.trim()
+        ? parsed.feedback.trim()
+        : "AI finished checking your diagram against the reference.",
+    strengths: Array.isArray(parsed?.strengths)
+      ? parsed.strengths.filter((s: any) => typeof s === "string" && s.trim())
+      : [],
+    missingOrIncorrect: Array.isArray(parsed?.missingOrIncorrect)
+      ? parsed.missingOrIncorrect.filter((s: any) => typeof s === "string" && s.trim())
+      : [],
+    labelResults,
+  };
 }

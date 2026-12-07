@@ -18,12 +18,27 @@ export interface Folder {
   updated_at?: string | null;
 }
 
+export type DeckType = 'standard' | 'diagram';
+
+export interface DiagramLabel {
+  id: string;
+  number: number;
+  text: string;
+  /** Normalized 0..1000 [ymin, xmin, ymax, xmax] bounding box over the label on the diagram image */
+  box_2d?: [number, number, number, number] | null;
+}
+
+export interface DiagramData {
+  labels: DiagramLabel[];
+}
+
 export interface Deck {
   id: string;
   folder_id: string | null;
   name: string;
   icon: string | null;
   description: string | null;
+  deck_type?: DeckType;
   created_at: string;
   updated_at?: string | null;
 }
@@ -57,12 +72,13 @@ export interface Flashcard {
   image_url?: string | null;
   front_image_url?: string | null;
   back_image_url?: string | null;
+  diagram_data?: string | null;
 }
 
 export interface RevisionHistory {
   id: string;
   flashcard_id: string | null;
-  type: 'flashcard' | 'quiz' | 'mock' | 'teach' | 'memorize';
+  type: 'flashcard' | 'quiz' | 'mock' | 'teach' | 'memorize' | 'diagram';
   score: number;
   reviewed_at: string;
   /** FSRS Rating (1=Again, 2=Hard, 3=Good, 4=Easy). Null for legacy/quiz rows. */

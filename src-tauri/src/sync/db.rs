@@ -22,7 +22,7 @@ pub async fn export_local_package(
     .await?;
 
     let decks = sqlx::query_as::<_, Deck>(
-        "SELECT id, folder_id, name, icon, description, created_at, updated_at FROM decks ORDER BY created_at ASC",
+        "SELECT id, folder_id, name, icon, description, deck_type, created_at, updated_at FROM decks ORDER BY created_at ASC",
     )
     .fetch_all(pool)
     .await?;
@@ -31,7 +31,7 @@ pub async fn export_local_package(
         r#"
         SELECT id, deck_id, front, back, tags, ease, interval_days, repetitions, next_review, created_at,
                stability, difficulty, state, reps, lapses, elapsed_days, scheduled_days, last_review,
-               image_url, front_image_url, back_image_url, updated_at
+               image_url, front_image_url, back_image_url, diagram_data, updated_at
         FROM flashcards ORDER BY created_at ASC
         "#,
     )
@@ -107,7 +107,7 @@ pub async fn export_local_package(
         exported_at: crate::sync::merger::chrono_now_iso(),
         client_id: client_id.to_string(),
         device_name: device_name.to_string(),
-        schema_version: 16,
+        schema_version: 17,
         min_compatible_app_version: Some("0.1.0".to_string()),
         subjects,
         folders,
@@ -287,13 +287,14 @@ pub async fn apply_sync_package_to_db(
     for d in &pkg.decks {
         sqlx::query(
             r#"
-            INSERT INTO decks (id, folder_id, name, icon, description, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO decks (id, folder_id, name, icon, description, deck_type, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 folder_id = excluded.folder_id,
                 name = excluded.name,
                 icon = excluded.icon,
                 description = excluded.description,
+                deck_type = excluded.deck_type,
                 updated_at = excluded.updated_at
             WHERE excluded.updated_at >= decks.updated_at OR decks.updated_at IS NULL
             "#,
@@ -303,6 +304,7 @@ pub async fn apply_sync_package_to_db(
         .bind(&d.name)
         .bind(&d.icon)
         .bind(&d.description)
+        .bind(d.deck_type.as_deref().unwrap_or("standard"))
         .bind(&d.created_at)
         .bind(&d.updated_at)
         .execute(&mut *tx)
@@ -316,8 +318,8 @@ pub async fn apply_sync_package_to_db(
             INSERT INTO flashcards (
                 id, deck_id, front, back, tags, ease, interval_days, repetitions, next_review, created_at,
                 stability, difficulty, state, reps, lapses, elapsed_days, scheduled_days, last_review,
-                image_url, front_image_url, back_image_url, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                image_url, front_image_url, back_image_url, diagram_data, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 deck_id = excluded.deck_id,
                 front = excluded.front,
@@ -338,6 +340,7 @@ pub async fn apply_sync_package_to_db(
                 image_url = excluded.image_url,
                 front_image_url = excluded.front_image_url,
                 back_image_url = excluded.back_image_url,
+                diagram_data = excluded.diagram_data,
                 updated_at = excluded.updated_at
             WHERE excluded.updated_at >= flashcards.updated_at
                OR flashcards.updated_at IS NULL
@@ -366,6 +369,7 @@ pub async fn apply_sync_package_to_db(
         .bind(&c.image_url)
         .bind(&c.front_image_url)
         .bind(&c.back_image_url)
+        .bind(&c.diagram_data)
         .bind(&c.updated_at)
         .execute(&mut *tx)
         .await?;

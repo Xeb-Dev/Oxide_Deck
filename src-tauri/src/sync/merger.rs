@@ -188,6 +188,7 @@ pub fn merge_sync_packages(local: SyncPackage, remote: SyncPackage) -> SyncPacka
                         image_url: content_source.image_url.clone().or(loc.image_url.clone()),
                         front_image_url: content_source.front_image_url.clone().or(loc.front_image_url.clone()),
                         back_image_url: content_source.back_image_url.clone().or(loc.back_image_url.clone()),
+                        diagram_data: content_source.diagram_data.clone().or(loc.diagram_data.clone()),
                         updated_at: Some(std::cmp::max(loc_updated, rem_updated).to_string()),
                     },
                 );
@@ -473,6 +474,7 @@ mod tests {
             image_url: None,
             front_image_url: None,
             back_image_url: None,
+            diagram_data: None,
             updated_at: Some("2026-09-01T10:00:00Z".to_string()),
         };
 
@@ -520,6 +522,7 @@ mod tests {
             image_url: None,
             front_image_url: None,
             back_image_url: None,
+            diagram_data: None,
             updated_at: None,
         };
 

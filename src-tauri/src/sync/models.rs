@@ -29,6 +29,8 @@ pub struct Deck {
     pub name: String,
     pub icon: Option<String>,
     pub description: Option<String>,
+    #[serde(default)]
+    pub deck_type: Option<String>,
     pub created_at: String,
     pub updated_at: Option<String>,
 }
@@ -56,6 +58,8 @@ pub struct Flashcard {
     pub image_url: Option<String>,
     pub front_image_url: Option<String>,
     pub back_image_url: Option<String>,
+    #[serde(default)]
+    pub diagram_data: Option<String>,
     pub updated_at: Option<String>,
 }
 

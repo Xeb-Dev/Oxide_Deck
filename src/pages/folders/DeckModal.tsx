@@ -2,46 +2,67 @@ import React, { useState, useEffect } from "react";
 import { X } from "lucide-react";
 import EmojiPicker from "../../components/EmojiPicker";
 import { getFolderPathLabel } from "../../utils/folderTree";
-import type { Deck, Folder } from "../../services/db";
+import type { Deck, Folder, DeckType } from "../../services/db";
 
 interface DeckModalProps {
   editingDeck: Deck | null;
   initialFolderId?: string;
+  defaultDeckType?: DeckType;
   isOpen: boolean;
   folders: Folder[];
   onClose: () => void;
-  onSave: (name: string, icon: string, description: string, folderId: string | null) => Promise<void>;
+  onSave: (
+    name: string,
+    icon: string,
+    description: string,
+    folderId: string | null,
+    deckType: DeckType
+  ) => Promise<void>;
 }
 
 export default function DeckModal({
   editingDeck,
   initialFolderId,
+  defaultDeckType = "standard",
   isOpen,
   folders,
   onClose,
   onSave,
 }: DeckModalProps) {
   const [deckName, setDeckName] = useState("");
-  const [deckIcon, setDeckIcon] = useState("🎴");
+  const [deckType, setDeckType] = useState<DeckType>(defaultDeckType);
+  const [deckIcon, setDeckIcon] = useState(defaultDeckType === "diagram" ? "📐" : "🎴");
   const [deckDesc, setDeckDesc] = useState("");
   const [deckFolderId, setDeckFolderId] = useState<string>("none");
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     if (editingDeck) {
+      const t: DeckType = editingDeck.deck_type === "diagram" ? "diagram" : "standard";
       setDeckName(editingDeck.name);
-      setDeckIcon(editingDeck.icon || "🎴");
+      setDeckType(t);
+      setDeckIcon(editingDeck.icon || (t === "diagram" ? "📐" : "🎴"));
       setDeckDesc(editingDeck.description || "");
       setDeckFolderId(editingDeck.folder_id || "none");
     } else {
       setDeckName("");
-      setDeckIcon("🎴");
+      setDeckType(defaultDeckType);
+      setDeckIcon(defaultDeckType === "diagram" ? "📐" : "🎴");
       setDeckDesc("");
       setDeckFolderId(initialFolderId || folders[0]?.id || "none");
     }
-  }, [editingDeck, initialFolderId, folders, isOpen]);
+  }, [editingDeck, initialFolderId, defaultDeckType, folders, isOpen]);
 
   if (!isOpen) return null;
+
+  const handleSelectDeckType = (nextType: DeckType) => {
+    setDeckType(nextType);
+    if (nextType === "diagram" && deckIcon === "🎴") {
+      setDeckIcon("📐");
+    } else if (nextType === "standard" && deckIcon === "📐") {
+      setDeckIcon("🎴");
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -50,7 +71,7 @@ export default function DeckModal({
     const folderIdVal = deckFolderId === "none" || !deckFolderId ? null : deckFolderId;
     try {
       setSaving(true);
-      await onSave(deckName, deckIcon, deckDesc, folderIdVal);
+      await onSave(deckName, deckIcon, deckDesc, folderIdVal, deckType);
       onClose();
     } finally {
       setSaving(false);
@@ -62,7 +83,7 @@ export default function DeckModal({
       <div className="notion-modal">
         <div className="notion-modal-header">
           <span className="notion-modal-title">
-            {editingDeck ? "Edit Deck" : "Create Deck"}
+            {editingDeck ? "Edit Deck" : defaultDeckType === "diagram" ? "Create Diagram Deck" : "Create Deck"}
           </span>
           <button className="theme-toggle-btn" onClick={onClose}>
             <X size={16} />
@@ -70,6 +91,61 @@ export default function DeckModal({
         </div>
         <form onSubmit={handleSubmit}>
           <div className="notion-modal-content">
+            <div className="notion-input-group">
+              <label>Deck Type</label>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px" }}>
+                <button
+                  type="button"
+                  onClick={() => handleSelectDeckType("standard")}
+                  style={{
+                    padding: "10px 12px",
+                    borderRadius: "8px",
+                    border:
+                      deckType === "standard"
+                        ? "2px solid var(--accent-color)"
+                        : "1px solid var(--border-color)",
+                    backgroundColor:
+                      deckType === "standard" ? "var(--accent-light)" : "var(--bg-secondary)",
+                    color: "var(--text-primary)",
+                    cursor: "pointer",
+                    textAlign: "left",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: "2px",
+                  }}
+                >
+                  <span style={{ fontWeight: 700, fontSize: "0.86rem" }}>🎴 Standard Deck</span>
+                  <span style={{ fontSize: "0.74rem", color: "var(--text-secondary)" }}>
+                    Terms, definitions & flashcards
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSelectDeckType("diagram")}
+                  style={{
+                    padding: "10px 12px",
+                    borderRadius: "8px",
+                    border:
+                      deckType === "diagram"
+                        ? "2px solid var(--accent-color)"
+                        : "1px solid var(--border-color)",
+                    backgroundColor:
+                      deckType === "diagram" ? "var(--accent-light)" : "var(--bg-secondary)",
+                    color: "var(--text-primary)",
+                    cursor: "pointer",
+                    textAlign: "left",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: "2px",
+                  }}
+                >
+                  <span style={{ fontWeight: 700, fontSize: "0.86rem" }}>📐 Diagram Deck</span>
+                  <span style={{ fontSize: "0.74rem", color: "var(--text-secondary)" }}>
+                    Records diagrams, labels & drawings
+                  </span>
+                </button>
+              </div>
+            </div>
             <div className="notion-input-group">
               <label>Deck Name</label>
               <input

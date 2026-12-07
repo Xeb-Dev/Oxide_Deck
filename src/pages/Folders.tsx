@@ -21,6 +21,7 @@ import {
   moveFlashcardToDeck,
   Folder,
   Deck,
+  DeckType,
   Flashcard,
   Subject,
 } from "../services/db";
@@ -45,11 +46,15 @@ import SubjectModal from "./folders/SubjectModal";
 import FolderModal from "./folders/FolderModal";
 import DeckModal from "./folders/DeckModal";
 import CardModal from "./folders/CardModal";
+import DiagramCardModal, {
+  type BulkDiagramSaveItem,
+  type DiagramSourceMode,
+} from "./diagrams/DiagramCardModal";
 import DeckDetailView from "./folders/DeckDetailView";
 
 interface FoldersProps {
   currentNav: {
-    page: "dashboard" | "folders" | "create" | "revision" | "settings" | "tests" | "scores" | "mock" | "memorize";
+    page: "dashboard" | "folders" | "create" | "revision" | "settings" | "tests" | "scores" | "mock" | "memorize" | "diagrams";
     deckId?: string;
     folderId?: string;
     openModal?: "subject" | "folder" | "deck";
@@ -88,6 +93,7 @@ export default function Folders({ currentNav, setCurrentNav, onSidebarRefresh }:
   const [editingSubject, setEditingSubject] = useState<Subject | null>(null);
 
   const [showCardModal, setShowCardModal] = useState(false);
+  const [cardModalSourceMode, setCardModalSourceMode] = useState<DiagramSourceMode>("pdf");
   const [editingCard, setEditingCard] = useState<Flashcard | null>(null);
 
   // QR Code Modals
@@ -268,13 +274,14 @@ export default function Folders({ currentNav, setCurrentNav, onSidebarRefresh }:
     name: string,
     icon: string,
     description: string,
-    folderId: string | null
+    folderId: string | null,
+    deckType: DeckType = "standard"
   ) => {
     try {
       if (editingDeck) {
-        await updateDeck(editingDeck.id, name, icon, description, folderId);
+        await updateDeck(editingDeck.id, name, icon, description, folderId, deckType);
       } else {
-        await createDeck(name, folderId, icon, description);
+        await createDeck(name, folderId, icon, description, deckType);
       }
       setEditingDeck(null);
       onSidebarRefresh();
@@ -313,14 +320,33 @@ export default function Folders({ currentNav, setCurrentNav, onSidebarRefresh }:
     back: string,
     tags: string,
     frontImg: string | null,
-    backImg: string | null
+    backImg: string | null,
+    diagramData?: string | null
   ) => {
     if (!selectedDeck) return;
     try {
       if (editingCard) {
-        await updateFlashcard(editingCard.id, front, back, tags, null, frontImg, backImg);
+        await updateFlashcard(
+          editingCard.id,
+          front,
+          back,
+          tags,
+          null,
+          frontImg,
+          backImg,
+          diagramData
+        );
       } else {
-        await createFlashcard(selectedDeck.id, front, back, tags, null, frontImg, backImg);
+        await createFlashcard(
+          selectedDeck.id,
+          front,
+          back,
+          tags,
+          null,
+          frontImg,
+          backImg,
+          diagramData ?? null
+        );
       }
       setEditingCard(null);
       const cards = await getFlashcards(selectedDeck.id);
@@ -515,10 +541,23 @@ export default function Folders({ currentNav, setCurrentNav, onSidebarRefresh }:
               returnNav: { page: "folders", deckId: selectedDeck.id },
             })
           }
+          onNavigateDiagrams={() =>
+            setCurrentNav({
+              page: "diagrams",
+              deckId: selectedDeck.id,
+              returnNav: { page: "folders", deckId: selectedDeck.id },
+            })
+          }
           onQrShare={() => handleQrShareDeck(selectedDeck)}
           onExport={() => handleExportDeck(selectedDeck.id)}
           onAddCard={() => {
             setEditingCard(null);
+            setCardModalSourceMode("upload");
+            setShowCardModal(true);
+          }}
+          onExtractPdfDiagrams={() => {
+            setEditingCard(null);
+            setCardModalSourceMode("pdf");
             setShowCardModal(true);
           }}
           onEditCard={(card) => {
@@ -528,13 +567,44 @@ export default function Folders({ currentNav, setCurrentNav, onSidebarRefresh }:
           onDeleteCard={handleDeleteCardClick}
         />
 
-        <CardModal
-          editingCard={editingCard}
-          isOpen={showCardModal}
-          onClose={() => setShowCardModal(false)}
-          onSave={handleSaveCard}
-          onShowBanner={(message, variant) => setBanner({ message, variant })}
-        />
+        {selectedDeck.deck_type === "diagram" || Boolean(editingCard?.diagram_data) ? (
+          <DiagramCardModal
+            editingCard={editingCard}
+            initialSourceMode={cardModalSourceMode}
+            isOpen={showCardModal}
+            onClose={() => setShowCardModal(false)}
+            onSave={handleSaveCard}
+            onBulkSave={async (items: BulkDiagramSaveItem[]) => {
+              for (const item of items) {
+                await createFlashcard(
+                  selectedDeck.id,
+                  item.front,
+                  item.back,
+                  item.tags,
+                  null,
+                  null,
+                  item.backImg,
+                  item.diagramData
+                );
+              }
+              const cards = await getFlashcards(selectedDeck.id);
+              setDeckCards(cards);
+              setBanner({
+                message: `Saved ${items.length} AI-extracted PDF diagram(s) into "${selectedDeck.name}"!`,
+                variant: "success",
+              });
+            }}
+            onShowBanner={(message, variant) => setBanner({ message, variant })}
+          />
+        ) : (
+          <CardModal
+            editingCard={editingCard}
+            isOpen={showCardModal}
+            onClose={() => setShowCardModal(false)}
+            onSave={handleSaveCard}
+            onShowBanner={(message, variant) => setBanner({ message, variant })}
+          />
+        )}
 
         {qrShareItem && (
           <QrShareModal
@@ -937,9 +1007,26 @@ export default function Folders({ currentNav, setCurrentNav, onSidebarRefresh }:
                         window.dispatchEvent(new Event("oxide-deck-db-refresh"));
                       }}
                     >
-                      <div className="deck-card-header">
-                        <span className="deck-card-emoji">{deck.icon || "🎴"}</span>
-                        <span className="deck-card-title">{deck.name}</span>
+                      <div className="deck-card-header" style={{ justifyContent: "space-between" }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: "8px", minWidth: 0 }}>
+                          <span className="deck-card-emoji">{deck.icon || (deck.deck_type === "diagram" ? "📐" : "🎴")}</span>
+                          <span className="deck-card-title">{deck.name}</span>
+                        </div>
+                        {deck.deck_type === "diagram" && (
+                          <span
+                            style={{
+                              fontSize: "0.66rem",
+                              fontWeight: 700,
+                              padding: "2px 6px",
+                              borderRadius: "999px",
+                              backgroundColor: "rgba(35, 131, 226, 0.14)",
+                              color: "var(--accent-color)",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            Diagram
+                          </span>
+                        )}
                       </div>
                       <p className="deck-card-desc">{deck.description || "No description."}</p>
 
