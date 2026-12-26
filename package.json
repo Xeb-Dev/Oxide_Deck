@@ -1,7 +1,7 @@
 {
   "name": "oxide_deck",
   "private": true,
-  "version": "1.4.1",
+  "version": "1.6.1",
   "type": "module",
   "scripts": {
     "dev": "vite",

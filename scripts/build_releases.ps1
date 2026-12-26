@@ -15,9 +15,9 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-# Resolve Workspace Root and Releases Base Directory
-$WorkspaceRoot = "c:\Users\Mark\vscode proj\Tauri\Oxide_deck\oxide_deck"
-$BaseReleasesDir = "C:\Users\Mark\vscode proj\Tauri\Oxide_deck\Releases"
+# Resolve Workspace Root and Releases Base Directory (sibling folder outside the git repo)
+$WorkspaceRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$BaseReleasesDir = Join-Path (Split-Path $WorkspaceRoot -Parent) "Releases"
 
 # Determine target folder name
 if ([string]::IsNullOrWhiteSpace($FolderName)) {
