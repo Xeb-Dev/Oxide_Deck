@@ -8,6 +8,15 @@ importers:
 
   .:
     dependencies:
+      '@fontsource/inter':
+        specifier: ^6.0.0
+        version: 6.0.0
+      '@fontsource/jetbrains-mono':
+        specifier: ^6.0.0
+        version: 6.0.0
+      '@fontsource/outfit':
+        specifier: ^6.0.0
+        version: 6.0.0
       '@tauri-apps/api':
         specifier: ^2
         version: 2.11.1
@@ -325,6 +334,15 @@ packages:
     engines: {node: '>=18'}
     cpu: [x64]
     os: [win32]
+
+  '@fontsource/inter@6.0.0':
+    resolution: {integrity: sha512-Czbu4oqh7nsu/uczFIfuTZue8ErqDNBOeIAb88RxiXkmVIEI2SHxWH/aIMO0XXqKx8FNDvLBAoA6pEgJjMILDw==}
+
+  '@fontsource/jetbrains-mono@6.0.0':
+    resolution: {integrity: sha512-S4DbTHiYD4Vt6i84EbC9TJPpk2WdanSxkNYrMvNhV0HW/mR3MWftWpsMNe2/7zwutbDrcsRuOfsl5ZSgnE/Olw==}
+
+  '@fontsource/outfit@6.0.0':
+    resolution: {integrity: sha512-GubOcuAWgNWAnaJ9fscQBNNB/kL0kPS0xm9sqX9RI9WpP0vqfVOd+186KztcRuWKmOMmBBzOrC8RQTGUyv5xbg==}
 
   '@jridgewell/gen-mapping@0.3.13':
     resolution: {integrity: sha512-2kkt/7niJ6MgEPxF0bYdQ6etZaA+fQvDcLKckhy1yIQOzaoKjBBjSj63/aLVjYE3qhRt5dvM+uUyfCg6UKCBbA==}
@@ -1372,6 +1390,12 @@ snapshots:
 
   '@esbuild/win32-x64@0.28.1':
     optional: true
+
+  '@fontsource/inter@6.0.0': {}
+
+  '@fontsource/jetbrains-mono@6.0.0': {}
+
+  '@fontsource/outfit@6.0.0': {}
 
   '@jridgewell/gen-mapping@0.3.13':
     dependencies:

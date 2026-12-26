@@ -1,7 +1,7 @@
 import React from "react";
-import { Bot, Sparkles, Bell, BrainCircuit, Database, Cloud } from "lucide-react";
+import { Bot, Sparkles, Bell, BrainCircuit, Database, Cloud, ShieldCheck } from "lucide-react";
 
-export type SettingsTabId = 'ai' | 'personas' | 'notifications' | 'fsrs' | 'sync' | 'data';
+export type SettingsTabId = 'ai' | 'personas' | 'notifications' | 'fsrs' | 'sync' | 'data' | 'privacy';
 
 export interface SettingsTabConfig {
   id: SettingsTabId;
@@ -54,5 +54,12 @@ export const SETTINGS_TABS: SettingsTabConfig[] = [
     icon: Database,
     description: 'Manage local database storage, backups, and app maintenance',
     keywords: ['database', 'reset', 'wipe', 'storage', 'backup', 'danger']
+  },
+  {
+    id: 'privacy',
+    label: 'Privacy & Legal',
+    icon: ShieldCheck,
+    description: 'Privacy policy, Cloud AI data-sharing consent, AI safety reports, and GPLv3 license',
+    keywords: ['privacy', 'policy', 'legal', 'license', 'gpl', 'consent', 'ai safety', 'report', 'terms']
   }
 ];

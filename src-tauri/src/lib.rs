@@ -1,14 +1,61 @@
 mod migrations;
 mod logger;
 mod sync;
+mod vault;
+
+const MAX_HTML_BYTES: usize = 10 * 1024 * 1024;
+
+pub(crate) fn validate_outbound_http_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    let rest = if let Some(r) = trimmed.strip_prefix("https://") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        r
+    } else {
+        return Err("Invalid URL protocol. Must start with http:// or https://".to_string());
+    };
+
+    let authority = rest.split(&['/', '?', '#'][..]).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    let host_lower = if host_port.starts_with('[') {
+        host_port
+            .split(']')
+            .next()
+            .unwrap_or("")
+            .trim_start_matches('[')
+            .to_lowercase()
+    } else {
+        host_port
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .to_lowercase()
+    };
+
+    if host_lower.is_empty() {
+        return Err("Invalid URL: missing host".to_string());
+    }
+
+    const BLOCKED_HOSTS: &[&str] = &[
+        "169.254.169.254",
+        "metadata.google.internal",
+        "metadata.goog",
+        "fd00:ec2::254",
+    ];
+    if BLOCKED_HOSTS.contains(&host_lower.as_str()) {
+        return Err("Blocked URL host for security reasons".to_string());
+    }
+
+    Ok(())
+}
 
 #[tauri::command]
 async fn fetch_url_html(url: String) -> Result<String, String> {
-    if !url.starts_with("http://") && !url.starts_with("https://") {
-        return Err("Invalid URL protocol. Must start with http:// or https://".to_string());
-    }
+    validate_outbound_http_url(&url)?;
 
     let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(20))
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
         .build()
         .map_err(|e| e.to_string())?;
@@ -24,12 +71,22 @@ async fn fetch_url_html(url: String) -> Result<String, String> {
         return Err(format!("Server returned error status: {}", status));
     }
 
-    let body = response
-        .text()
+    if let Some(len) = response.content_length() {
+        if len > MAX_HTML_BYTES as u64 {
+            return Err("Remote page exceeds the 10 MB size limit.".to_string());
+        }
+    }
+
+    let bytes = response
+        .bytes()
         .await
         .map_err(|e| format!("Failed to read response body: {}", e))?;
 
-    Ok(body)
+    if bytes.len() > MAX_HTML_BYTES {
+        return Err("Remote page exceeds the 10 MB size limit.".to_string());
+    }
+
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 #[tauri::command]
@@ -38,7 +95,13 @@ async fn proxy_post_request(
     headers: std::collections::HashMap<String, String>,
     body: String,
 ) -> Result<String, String> {
-    let client = reqwest::Client::new();
+    validate_outbound_http_url(&url)?;
+
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(120))
+        .build()
+        .map_err(|e| e.to_string())?;
     let mut request_builder = client.post(&url);
 
     for (key, value) in headers {
@@ -98,6 +161,7 @@ async fn webdav_exec(
     headers: std::collections::HashMap<String, String>,
     body: Option<String>,
 ) -> Result<WebdavResponse, String> {
+    validate_outbound_http_url(&url)?;
     let client = get_webdav_client();
 
     let method_upper = method.to_uppercase();
@@ -234,7 +298,9 @@ pub fn run() {
             logger::save_logs_to_file,
             logger::clear_all_logs,
             sync::sync_run_native,
-            sync::resolve_media_file_path
+            sync::resolve_media_file_path,
+            vault::vault_get_secrets,
+            vault::vault_set_secrets
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -282,5 +348,29 @@ async fn sync_webdav_workmanager_config(
 
     let _ = (enabled, interval_minutes, server_url, username, password, remote_path);
     Ok(())
+}
+
+#[cfg(test)]
+mod url_guard_tests {
+    use super::validate_outbound_http_url;
+
+    #[test]
+    fn allows_valid_public_and_local_urls() {
+        assert!(validate_outbound_http_url("https://en.wikipedia.org/wiki/Cell").is_ok());
+        assert!(validate_outbound_http_url("http://localhost:1234/v1/chat/completions").is_ok());
+        assert!(validate_outbound_http_url("http://127.0.0.1:11434/v1/chat/completions").is_ok());
+        assert!(validate_outbound_http_url("https://cloud.example.com/dav/").is_ok());
+    }
+
+    #[test]
+    fn blocks_non_http_and_metadata_ssrf_urls() {
+        assert!(validate_outbound_http_url("file:///etc/passwd").is_err());
+        assert!(validate_outbound_http_url("javascript:alert(1)").is_err());
+        assert!(validate_outbound_http_url("data:text/html,hi").is_err());
+        assert!(validate_outbound_http_url("http://169.254.169.254/latest/meta-data/").is_err());
+        assert!(validate_outbound_http_url("http://metadata.google.internal/computeMetadata/").is_err());
+        assert!(validate_outbound_http_url("http://[fd00:ec2::254]/latest/").is_err());
+        assert!(validate_outbound_http_url("https://").is_err());
+    }
 }
 

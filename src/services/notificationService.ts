@@ -171,8 +171,9 @@ async function getTauriNotificationPlugin(): Promise<any | null> {
   if (typeof window === "undefined") return null;
   const w = window as any;
   if (w.__TAURI__?.notification) return w.__TAURI__.notification;
+  if (!w.__TAURI_INTERNALS__ && !w.__TAURI__) return null;
   try {
-    const notif = await new Function('return import("@tauri-apps/plugin-notification")')();
+    const notif = await import("@tauri-apps/plugin-notification");
     return notif;
   } catch {
     return null;

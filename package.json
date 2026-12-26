@@ -9,9 +9,14 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "build:release": "powershell -ExecutionPolicy Bypass -File scripts/build_releases.ps1",
+    "build:release:github": "powershell -ExecutionPolicy Bypass -File scripts/build_releases.ps1 -Channel direct",
+    "build:release:store": "powershell -ExecutionPolicy Bypass -File scripts/build_releases.ps1 -Channel store",
     "version:set": "node scripts/bump_version.js"
   },
   "dependencies": {
+    "@fontsource/inter": "^6.0.0",
+    "@fontsource/jetbrains-mono": "^6.0.0",
+    "@fontsource/outfit": "^6.0.0",
     "@tauri-apps/api": "^2",
     "@tauri-apps/plugin-dialog": "^2.7.2",
     "@tauri-apps/plugin-fs": "^2.5.1",

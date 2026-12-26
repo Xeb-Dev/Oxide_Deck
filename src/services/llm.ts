@@ -6,6 +6,8 @@ import {
   resolveImageToBase64,
   resolveReferenceDiagramPictureToBase64,
 } from '../utils/image';
+import { getSecureSecrets } from './secureStorage';
+import { ensureCloudAIConsent } from './aiConsent';
 
 export interface AIConfig {
   provider: 'gemini' | 'groq' | 'local';
@@ -89,12 +91,13 @@ const DEFAULT_PERSONALITIES: LearningPersonality[] = [
 export function getAIConfig(): AIConfig {
   const providerRaw = localStorage.getItem('oxide_deck_ai_provider');
   const provider = providerRaw === 'grok' ? 'groq' : (providerRaw as any) || 'gemini';
+  const secrets = getSecureSecrets();
   
   return {
     provider,
-    geminiKey: localStorage.getItem('oxide_deck_gemini_key') || '',
+    geminiKey: secrets.geminiKey || '',
     geminiModel: localStorage.getItem('oxide_deck_gemini_model') || 'gemini-1.5-flash',
-    groqKey: localStorage.getItem('oxide_deck_groq_key') || localStorage.getItem('oxide_deck_grok_key') || '',
+    groqKey: secrets.groqKey || '',
     groqModel: localStorage.getItem('oxide_deck_groq_model') || localStorage.getItem('oxide_deck_grok_model') || 'llama-3.3-70b-versatile',
     localUrl: localStorage.getItem('oxide_deck_local_url') || 'http://localhost:1234/v1',
     localModel: localStorage.getItem('oxide_deck_local_model') || 'lmstudio-model',
@@ -169,6 +172,14 @@ async function callLLM(
   const taskConfig = getTaskAIConfig(task);
 
   const provider = taskConfig.provider === 'global' ? config.provider : taskConfig.provider;
+  if (provider === 'gemini' || provider === 'groq') {
+    const allowed = await ensureCloudAIConsent(provider);
+    if (!allowed) {
+      throw new Error(
+        "Cloud AI request cancelled. You can enable Cloud AI data sharing or switch to a Local LLM in Settings."
+      );
+    }
+  }
   let model = '';
   if (taskConfig.provider !== 'global' && taskConfig.model.trim()) {
     model = taskConfig.model.trim();

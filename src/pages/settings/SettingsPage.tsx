@@ -7,10 +7,12 @@ import NotificationSettings from "./sections/NotificationSettings";
 import FSRSSettings from "./sections/FSRSSettings";
 import WebDAVSyncSettings from "./sections/WebDAVSyncSettings";
 import DataSettings from "./sections/DataSettings";
+import PrivacyLegalSettings from "./sections/PrivacyLegalSettings";
 import StatusBanner, { StatusVariant } from "../../components/StatusBanner";
 import { resetDatabase, getFSRSParameters, optimizeFSRSParameters, resetFSRSParameters, FsrsParametersInfo } from "../../services/db";
 import { getAIConfig, getLearningPersonalities, LearningPersonality, saveLearningPersonalities, LLMTask, TaskAIConfig, getTaskAIConfig, saveTaskAIConfig } from "../../services/llm";
 import { getNotificationSettings, saveNotificationSettings, requestNotificationPermission, triggerNotification, NotificationSettings as NotifSettingsType } from "../../services/notificationService";
+import { setSecureSecret, clearAllSecureSecrets } from "../../services/secureStorage";
 import { useModal } from "../../context/ModalContext";
 
 export default function SettingsPage() {
@@ -75,13 +77,13 @@ export default function SettingsPage() {
     getFSRSParameters().then(setFsrsParams).catch((e) => console.error("Failed to load FSRS params:", e));
   }, []);
 
-  // Save changes to localStorage
+  // Save non-secret settings to localStorage and API keys to the native encrypted vault
   useEffect(() => {
     if (!isLoaded) return;
     localStorage.setItem("oxide_deck_ai_provider", provider);
-    localStorage.setItem("oxide_deck_gemini_key", geminiKey);
+    void setSecureSecret("geminiKey", geminiKey);
     localStorage.setItem("oxide_deck_gemini_model", geminiModel);
-    localStorage.setItem("oxide_deck_groq_key", groqKey);
+    void setSecureSecret("groqKey", groqKey);
     localStorage.setItem("oxide_deck_groq_model", groqModel);
     localStorage.setItem("oxide_deck_local_url", localUrl);
     localStorage.setItem("oxide_deck_local_model", localModel);
@@ -199,6 +201,7 @@ export default function SettingsPage() {
     if (ok) {
       try {
         await resetDatabase();
+        await clearAllSecureSecrets();
         setSaveStatus({ message: "Database has been reset successfully. Refreshing...", variant: "success" });
         window.location.reload();
       } catch (e) {
@@ -383,6 +386,12 @@ export default function SettingsPage() {
             {activeTab === 'data' && (
               <DataSettings
                 onResetDB={handleResetDB}
+                onNotify={(message, variant) => setSaveStatus({ message, variant })}
+              />
+            )}
+
+            {activeTab === 'privacy' && (
+              <PrivacyLegalSettings
                 onNotify={(message, variant) => setSaveStatus({ message, variant })}
               />
             )}

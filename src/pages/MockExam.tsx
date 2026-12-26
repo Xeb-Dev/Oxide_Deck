@@ -14,6 +14,7 @@ import {
 import MathText from "../components/MathText";
 import StatusBanner, { StatusVariant } from "../components/StatusBanner";
 import ConfirmModal from "../components/ConfirmModal";
+import ReportAIContentButton from "../components/ReportAIContentButton";
 import { useModal } from "../context/ModalContext";
 
 interface MockExamProps {
@@ -820,22 +821,29 @@ export default function MockExamPage({ currentNav, setCurrentNav, onExamActiveCh
               )}
             </div>
 
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: "10px", marginTop: "20px" }}>
-              <button
-                className="notion-btn secondary"
-                onClick={() => {
-                  setMockQuestions([]);
-                  setSubmitted(false);
-                }}
-              >
-                Take Another Mock Exam
-              </button>
-              <button
-                className="notion-btn primary"
-                onClick={() => setCurrentNav({ page: "scores" })}
-              >
-                View Scores & Analytics Tab
-              </button>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "10px", marginTop: "20px", flexWrap: "wrap" }}>
+              <ReportAIContentButton
+                compact
+                feature="Mock Exam AI Grading"
+                contentPreview={analysisResult.summary}
+              />
+              <div style={{ display: "flex", gap: "10px" }}>
+                <button
+                  className="notion-btn secondary"
+                  onClick={() => {
+                    setMockQuestions([]);
+                    setSubmitted(false);
+                  }}
+                >
+                  Take Another Mock Exam
+                </button>
+                <button
+                  className="notion-btn primary"
+                  onClick={() => setCurrentNav({ page: "scores" })}
+                >
+                  View Scores & Analytics Tab
+                </button>
+              </div>
             </div>
           </div>
         </div>

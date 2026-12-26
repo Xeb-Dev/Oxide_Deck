@@ -33,8 +33,17 @@ class WebDavSyncWorker(
         val enabled = prefs.getBoolean(KEY_ENABLED, false)
         val serverUrl = prefs.getString(KEY_SERVER_URL, "") ?: ""
         val username = prefs.getString(KEY_USERNAME, "") ?: ""
-        val password = prefs.getString(KEY_PASSWORD, "") ?: ""
+        val storedPassword = prefs.getString(KEY_PASSWORD, "") ?: ""
+        val password = KeystoreCrypto.decrypt(storedPassword)
         val remotePath = prefs.getString(KEY_REMOTE_PATH, "/OxideDeck") ?: "/OxideDeck"
+
+        // One-time upgrade: re-save legacy plaintext password encrypted via AndroidKeyStore
+        if (storedPassword.isNotEmpty() && !storedPassword.startsWith("enc:")) {
+            val reEncrypted = KeystoreCrypto.encrypt(storedPassword)
+            if (reEncrypted.isNotEmpty()) {
+                prefs.edit().putString(KEY_PASSWORD, reEncrypted).apply()
+            }
+        }
 
         if (!enabled || serverUrl.isBlank() || username.isBlank()) {
             Log.d(TAG, "WebDAV background sync skipped: not configured or disabled.")

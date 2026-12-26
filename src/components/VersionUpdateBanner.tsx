@@ -26,13 +26,19 @@ export default function VersionUpdateBanner() {
 
   if (!updateInfo || dismissed) return null;
 
+  const distributionChannel = import.meta.env.VITE_DISTRIBUTION_CHANNEL || "direct";
+  const isDirectBuild = distributionChannel === "direct";
+  const isPlayStoreBuild = distributionChannel === "playstore";
+
   const handleOpenRelease = async () => {
-    const url = "https://github.com/Xeb-Dev/oxide_deck/releases/latest";
+    const url = isPlayStoreBuild
+      ? "https://play.google.com/store/apps/details?id=com.mark.oxidedeck"
+      : "https://github.com/Xeb-Dev/oxide_deck/releases/latest";
     try {
       const { openUrl } = await import("@tauri-apps/plugin-opener");
       await openUrl(url);
     } catch {
-      window.open(url, "_blank");
+      window.open(url, "_blank", "noopener,noreferrer");
     }
   };
 
@@ -47,19 +53,25 @@ export default function VersionUpdateBanner() {
         </div>
         <div className="version-update-banner-text">
           {updateInfo.message ||
-            `A newer version of Oxide Deck (${updateInfo.required_version || "latest"}) is required to synchronize with the remote database. Cloud sync has been paused to protect your local data.`}
+            (isDirectBuild
+              ? `A newer version of Oxide Deck (${updateInfo.required_version || "latest"}) is required to synchronize with the remote database. Cloud sync has been paused to protect your local data.`
+              : isPlayStoreBuild
+              ? `A newer version of Oxide Deck (${updateInfo.required_version || "latest"}) is required for cloud sync. Please update from Google Play to resume syncing.`
+              : `A newer version of Oxide Deck (${updateInfo.required_version || "latest"}) is required for cloud sync. Please install the latest update from the Microsoft Store to resume syncing.`)}
         </div>
       </div>
       <div className="version-update-banner-actions">
-        <button
-          type="button"
-          onClick={handleOpenRelease}
-          className="version-update-banner-btn"
-          title="Download latest version"
-        >
-          <ExternalLink size={14} />
-          <span>Update Now</span>
-        </button>
+        {(isDirectBuild || isPlayStoreBuild) && (
+          <button
+            type="button"
+            onClick={handleOpenRelease}
+            className="version-update-banner-btn"
+            title={isPlayStoreBuild ? "Open Oxide Deck on Google Play" : "Download latest version"}
+          >
+            <ExternalLink size={14} />
+            <span>{isPlayStoreBuild ? "Update on Google Play" : "Update Now"}</span>
+          </button>
+        )}
         <button
           type="button"
           onClick={() => setDismissed(true)}

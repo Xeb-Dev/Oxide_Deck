@@ -12,6 +12,7 @@ import {
   XCircle,
 } from "lucide-react";
 import MathText from "../../components/MathText";
+import ReportAIContentButton from "../../components/ReportAIContentButton";
 import { reviewTestAnswers, TestQuestionReview } from "../../services/llm";
 import type { Test, TestQuestion, Subject } from "../../services/db";
 
@@ -593,6 +594,13 @@ export default function TestDetailView({
                           }}
                         >
                           {review!.feedback}
+                        </div>
+                        <div style={{ marginTop: "6px" }}>
+                          <ReportAIContentButton
+                            compact
+                            feature="Test Answer AI Review"
+                            contentPreview={review!.feedback}
+                          />
                         </div>
                       </div>
                     )}

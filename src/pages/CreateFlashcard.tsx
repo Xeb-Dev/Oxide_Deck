@@ -41,6 +41,7 @@ import EmojiPicker from "../components/EmojiPicker";
 import { PdfViewer, PdfSnippet } from "../components/PDFViewer";
 import StatusBanner, { StatusVariant } from "../components/StatusBanner";
 import DiagramCardModal from "./diagrams/DiagramCardModal";
+import ReportAIContentButton from "../components/ReportAIContentButton";
 import { emitToast } from "../services/notificationService";
 
 const DRAFT_STORAGE_KEY = "oxide_deck_flashcard_creation_draft";
@@ -2053,6 +2054,19 @@ export default function CreateFlashcard({ currentNav, onSidebarRefresh, onUnsave
                   Save Selected ({Object.values(selectedCardIndexes).filter(Boolean).length})
                 </button>
               </div>
+            </div>
+
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", flexWrap: "wrap", fontSize: "0.78rem", color: "var(--text-muted)" }}>
+              <span>AI-generated content may contain inaccuracies — please verify before saving.</span>
+              <ReportAIContentButton
+                compact
+                feature="Flashcard Generation"
+                contentPreview={extractedCards.slice(0, 3).map((c) => `${c.front}: ${c.back}`).join(" | ")}
+                onDismissContent={() => {
+                  setExtractedCards([]);
+                  setSelectedCardIndexes({});
+                }}
+              />
             </div>
 
             {!selectedDeckId && (

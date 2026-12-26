@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { getSecureSecrets, setSecureSecret } from "./secureStorage";
 
 export interface WebDavConfig {
   enabled: boolean;
@@ -50,6 +51,7 @@ export interface WebDavResponse {
 }
 
 export function loadWebDavConfig(): WebDavConfig {
+  const vaultPassword = getSecureSecrets().webdavPassword;
   try {
     const raw = localStorage.getItem("oxide_deck_webdav_config");
     if (raw) {
@@ -63,16 +65,26 @@ export function loadWebDavConfig(): WebDavConfig {
           parsed.syncIntervalUnit = 'disabled';
         }
       }
-      return { ...DEFAULT_WEBDAV_CONFIG, ...parsed };
+      return {
+        ...DEFAULT_WEBDAV_CONFIG,
+        ...parsed,
+        password: vaultPassword || parsed.password || "",
+      };
     }
   } catch (e) {
     console.error("Failed to load WebDAV config:", e);
   }
-  return DEFAULT_WEBDAV_CONFIG;
+  return { ...DEFAULT_WEBDAV_CONFIG, password: vaultPassword || "" };
 }
 
 export function saveWebDavConfig(config: WebDavConfig): void {
-  localStorage.setItem("oxide_deck_webdav_config", JSON.stringify(config));
+  // Store password only in the native encrypted vault, never in plaintext localStorage
+  void setSecureSecret("webdavPassword", config.password || "");
+  const sanitizedForLocalStorage: WebDavConfig = {
+    ...config,
+    password: "",
+  };
+  localStorage.setItem("oxide_deck_webdav_config", JSON.stringify(sanitizedForLocalStorage));
   if (typeof window !== "undefined") {
     window.dispatchEvent(new CustomEvent("webdav-config-changed", { detail: config }));
   }

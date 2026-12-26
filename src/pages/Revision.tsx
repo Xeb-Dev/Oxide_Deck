@@ -15,6 +15,7 @@ import {
 import MathText from "../components/MathText";
 import StatusBanner from "../components/StatusBanner";
 import FlashcardImage from "../components/FlashcardImage";
+import ReportAIContentButton from "../components/ReportAIContentButton";
 
 interface RevisionProps {
   currentNav: {
@@ -697,9 +698,16 @@ export default function Revision({ currentNav, setCurrentNav }: RevisionProps) {
         <div>
           <span className="page-emoji">📝</span>
           <h1 className="page-title">AI Quiz: {deck?.name}</h1>
-          <p className="sub-description">
-            Test your learning recall. Short answer questions are graded in real-time by the AI.
-          </p>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", flexWrap: "wrap" }}>
+            <p className="sub-description" style={{ margin: 0 }}>
+              Test your learning recall. Short answer questions are graded in real-time by the AI.
+            </p>
+            <ReportAIContentButton
+              compact
+              feature="AI Quiz Generation"
+              contentPreview={quizQuestions.slice(0, 2).map((q) => q.question).join(" | ")}
+            />
+          </div>
         </div>
 
         <div className="divider" />
@@ -1096,9 +1104,18 @@ export default function Revision({ currentNav, setCurrentNav }: RevisionProps) {
                     }}>
                       {message.content}
                     </div>
-                    {message.role === 'assistant' && typeof message.score === 'number' && (
-                      <div style={{ marginTop: "4px", fontSize: "0.75rem", color: "var(--text-muted)" }}>
-                        Persona score: {message.score}%
+                    {message.role === 'assistant' && (
+                      <div style={{ marginTop: "4px", display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+                        {typeof message.score === 'number' && (
+                          <span style={{ fontSize: "0.75rem", color: "var(--text-muted)" }}>
+                            Persona score: {message.score}%
+                          </span>
+                        )}
+                        <ReportAIContentButton
+                          compact
+                          feature="Teach Mode AI Tutor"
+                          contentPreview={message.content}
+                        />
                       </div>
                     )}
                   </div>
@@ -1167,13 +1184,19 @@ export default function Revision({ currentNav, setCurrentNav }: RevisionProps) {
               <p style={{ fontSize: "0.88rem", lineHeight: "1.4", margin: 0 }}>
                 {aiValidation.feedback}
               </p>
-              <div style={{ display: "flex", gap: "8px" }}>
+              <div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" }}>
                 <button className="notion-btn" style={{ padding: "6px 12px", fontSize: "0.82rem" }} onClick={handleAcceptAIValidation}>
                   Accept AI Grade & Next
                 </button>
                 <button className="notion-btn secondary" style={{ padding: "6px 12px", fontSize: "0.82rem" }} onClick={() => setAiValidation(null)}>
                   Change Answer
                 </button>
+                <ReportAIContentButton
+                  compact
+                  feature="AI Answer Validation"
+                  contentPreview={aiValidation.feedback}
+                  onDismissContent={() => setAiValidation(null)}
+                />
               </div>
             </div>
           )}

@@ -45,12 +45,13 @@ class MainActivity : TauriActivity() {
       password: String,
       remotePath: String
     ) {
+      val encryptedPassword = if (password.isBlank()) "" else KeystoreCrypto.encrypt(password)
       val prefs = context.getSharedPreferences(WebDavSyncWorker.PREFS_NAME, Context.MODE_PRIVATE)
       prefs.edit()
         .putBoolean(WebDavSyncWorker.KEY_ENABLED, enabled)
         .putString(WebDavSyncWorker.KEY_SERVER_URL, serverUrl)
         .putString(WebDavSyncWorker.KEY_USERNAME, username)
-        .putString(WebDavSyncWorker.KEY_PASSWORD, password)
+        .putString(WebDavSyncWorker.KEY_PASSWORD, encryptedPassword)
         .putString(WebDavSyncWorker.KEY_REMOTE_PATH, remotePath)
         .apply()
 

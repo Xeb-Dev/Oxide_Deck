@@ -27,6 +27,7 @@ import DiagramDrawingCanvas, {
 } from "../../components/DiagramDrawingCanvas";
 import FlashcardImage from "../../components/FlashcardImage";
 import MaskedDiagramViewer from "../../components/MaskedDiagramViewer";
+import ReportAIContentButton from "../../components/ReportAIContentButton";
 import type { DiagramSessionOutcome } from "./DiagramWordsMemorizer";
 import { sounds } from "../../utils/soundEffects";
 
@@ -879,6 +880,11 @@ export default function DiagramDrawingMemorizer({
               <button type="button" className="notion-btn secondary" onClick={handleRetryCurrent}>
                 <RotateCcw size={15} /> Redraw / Try Again
               </button>
+              <ReportAIContentButton
+                compact
+                feature="Diagram AI Evaluation"
+                contentPreview={evaluation.missingOrIncorrect.join("; ") || evaluation.strengths.join("; ")}
+              />
             </div>
             <button type="button" className="notion-btn" onClick={handleNextDiagram}>
               {cardIndex + 1 < cards.length ? (

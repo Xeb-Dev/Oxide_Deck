@@ -1,5 +1,4 @@
-/* Import modern sans-serif fonts */
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Outfit:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap');
+/* Fonts (Inter, Outfit, JetBrains Mono) are bundled locally via @fontsource in src/main.tsx */
 
 :root {
   /* Fonts */

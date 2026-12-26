@@ -38,6 +38,8 @@ interface NavigationState {
 import ToastBanner from "./components/ToastBanner";
 import VersionUpdateBanner from "./components/VersionUpdateBanner";
 import ConfirmModal from "./components/ConfirmModal";
+import AIConsentModal from "./components/AIConsentModal";
+import ReportAIContentModal from "./components/ReportAIContentModal";
 
 function App() {
   const [currentNav, setCurrentNav] = useState<NavigationState>({
@@ -291,6 +293,8 @@ function App() {
     <>
       <ToastBanner />
       <VersionUpdateBanner />
+      <AIConsentModal />
+      <ReportAIContentModal />
       <ConfirmModal
         isOpen={showLeaveConfirm}
         title="Leave Mock Exam?"

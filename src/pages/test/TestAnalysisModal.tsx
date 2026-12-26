@@ -1,6 +1,7 @@
 import React from "react";
 import { Sparkles, X } from "lucide-react";
 import MathText from "../../components/MathText";
+import ReportAIContentButton from "../../components/ReportAIContentButton";
 import type { FullTestAnalysisResult } from "../../services/llm";
 import type { Test } from "../../services/db";
 
@@ -333,18 +334,25 @@ export default function TestAnalysisModal({
             borderTop: "1px solid var(--border-color)",
           }}
         >
-          <button
-            className="notion-btn secondary"
-            onClick={(e) => {
-              const t = test;
-              onClose();
-              onReanalyze(t, e);
-            }}
-            style={{ padding: "8px 14px", fontSize: "0.85rem" }}
-            title="Re-run AI diagnostic analysis on this test"
-          >
-            <Sparkles size={14} /> Re-analyze with AI
-          </button>
+          <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+            <button
+              className="notion-btn secondary"
+              onClick={(e) => {
+                const t = test;
+                onClose();
+                onReanalyze(t, e);
+              }}
+              style={{ padding: "8px 14px", fontSize: "0.85rem" }}
+              title="Re-run AI diagnostic analysis on this test"
+            >
+              <Sparkles size={14} /> Re-analyze with AI
+            </button>
+            <ReportAIContentButton
+              compact
+              feature="AI Test Diagnostic Analysis"
+              contentPreview={result.summary}
+            />
+          </div>
           <div style={{ display: "flex", gap: "10px" }}>
             <button
               className="notion-btn secondary"

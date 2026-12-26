@@ -37,6 +37,7 @@ export default function MathText({ children, className, style, as: Tag = "div" }
             displayMode: seg.displayMode,
             throwOnError: false,
             strict: false,
+            trust: false,
           });
           return (
             <span

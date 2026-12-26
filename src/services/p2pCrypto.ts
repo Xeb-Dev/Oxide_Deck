@@ -239,8 +239,8 @@ export async function encryptPackagePayload(
     const chunkData = compressedBase64.substring(start, end);
     const chunkIndex = i + 1; // 1-based index
 
-    // Pure URL-safe HTTPS format without unnecessary query params
-    const qrUrl = `https://oxide.app/s?h=${sessionHash}&c=${chunkIndex}&t=${totalChunks}&y=${itemType}&d=${chunkData}`;
+    // Owned custom URI scheme for 100% offline QR sharing (no unowned external domain)
+    const qrUrl = `oxidedeck://share?h=${sessionHash}&c=${chunkIndex}&t=${totalChunks}&y=${itemType}&d=${chunkData}`;
     qrStrings.push(qrUrl);
   }
 
@@ -255,16 +255,25 @@ export async function encryptPackagePayload(
 }
 
 /**
- * Parse any scanned QR code string (supports standard HTTPS URLs, custom protocols, and legacy formats)
+ * Parse any scanned QR code string (supports oxidedeck://share, legacy HTTPS URLs, and OXPKG formats)
  */
 export function parseScannedQrString(rawString: string): ScannedChunk {
   const trimmed = rawString.trim();
 
-  // 1. Standard HTTPS URL Format: https://oxide.app/s?h=...&c=...&t=...&y=...&n=...&d=...
-  if (trimmed.includes("oxide.app/s?") || trimmed.includes("oxidedeck://share?") || trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+  // 1. Owned custom scheme (oxidedeck://share?...) or legacy HTTPS URL format
+  if (
+    trimmed.startsWith("oxidedeck://share?") ||
+    trimmed.includes("oxidedeck://share?") ||
+    trimmed.includes("oxide.app/s?") ||
+    trimmed.startsWith("http://") ||
+    trimmed.startsWith("https://")
+  ) {
     try {
-      const url = new URL(trimmed);
-      const params = url.searchParams;
+      const qIdx = trimmed.indexOf("?");
+      const params =
+        qIdx !== -1
+          ? new URLSearchParams(trimmed.slice(qIdx + 1))
+          : new URL(trimmed).searchParams;
       const sessionHash = params.get("h") || "pkg1";
       const chunkIndex = parseInt(params.get("c") || "1", 10);
       const totalChunks = parseInt(params.get("t") || "1", 10);
