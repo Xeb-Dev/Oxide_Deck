@@ -53,6 +53,7 @@ fn create_test_flashcard(id: &str, deck_id: &str, front: &str, back: &str) -> Fl
         front_image_url: None,
         back_image_url: None,
         diagram_data: None,
+        memorize_data: None,
         updated_at: Some("2026-09-06T12:00:00Z".to_string()),
     }
 }
@@ -489,6 +490,7 @@ async fn test_sqlite_foreign_key_cascades_and_tombstone_application() {
             front_image_url TEXT,
             back_image_url TEXT,
             diagram_data TEXT,
+            memorize_data TEXT,
             updated_at DATETIME,
             FOREIGN KEY(deck_id) REFERENCES decks(id) ON DELETE CASCADE
         );
@@ -861,6 +863,48 @@ fn test_diagram_deck_and_diagram_data_sync_merge() {
     assert_eq!(merged.flashcards.len(), 1);
     assert_eq!(merged.flashcards[0].diagram_data.as_deref(), Some(diagram_json));
     assert_eq!(merged.flashcards[0].reps, Some(3));
+}
+
+// ============================================================================
+// TEST 13: Memorize Data Independent Sync Merge Preservation
+// ============================================================================
+#[test]
+fn test_memorize_data_sync_merge() {
+    let mut device_a = create_test_package("device_a", "Phone");
+    let mut device_b = create_test_package("device_b", "Desktop");
+
+    let deck = Deck {
+        id: "deck_bio".to_string(),
+        folder_id: None,
+        name: "Biology Definitions".to_string(),
+        icon: Some("🧬".to_string()),
+        description: None,
+        deck_type: Some("standard".to_string()),
+        created_at: "2026-12-08T10:00:00Z".to_string(),
+        updated_at: Some("2026-12-08T10:00:00Z".to_string()),
+    };
+    device_a.decks.push(deck.clone());
+    device_b.decks.push(deck);
+
+    let older_mem = r#"{"masteryScore":45,"cleanStreak":0,"totalReps":1,"hintedReps":1,"bestScaffoldLevel":2,"lastOutcome":"hinted","lastMemorizeAt":"2026-12-08T11:00:00Z"}"#;
+    let newer_mem = r#"{"masteryScore":92,"cleanStreak":2,"totalReps":3,"hintedReps":1,"bestScaffoldLevel":5,"lastOutcome":"clean","lastMemorizeAt":"2026-12-08T15:00:00Z"}"#;
+
+    // Device A edited card front text later (16:00) with older memorize_data (11:00)
+    let mut card_a = create_test_flashcard("bio_1", "deck_bio", "Osmosis (Edited)", "Net movement of water");
+    card_a.updated_at = Some("2026-12-08T16:00:00Z".to_string());
+    card_a.memorize_data = Some(older_mem.to_string());
+    device_a.flashcards.push(card_a);
+
+    // Device B practiced Memorise mode at 15:00 (newer memorize_data) with older card content updated_at (10:00)
+    let mut card_b = create_test_flashcard("bio_1", "deck_bio", "Osmosis", "Net movement of water");
+    card_b.updated_at = Some("2026-12-08T10:00:00Z".to_string());
+    card_b.memorize_data = Some(newer_mem.to_string());
+    device_b.flashcards.push(card_b);
+
+    let merged = merge_sync_packages(device_a, device_b);
+    assert_eq!(merged.flashcards.len(), 1);
+    assert_eq!(merged.flashcards[0].front, "Osmosis (Edited)");
+    assert_eq!(merged.flashcards[0].memorize_data.as_deref(), Some(newer_mem));
 }
 
 

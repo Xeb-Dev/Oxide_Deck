@@ -1,6 +1,11 @@
 import type { TestQuestionType, DiagramLabel } from './db';
 import { serializeDiagramData } from './db';
-import { convertToWebP, cropWebPImageWithPadding, resolveImageToBase64 } from '../utils/image';
+import {
+  convertToWebP,
+  cropWebPImageWithPadding,
+  resolveImageToBase64,
+  resolveReferenceDiagramPictureToBase64,
+} from '../utils/image';
 
 export interface AIConfig {
   provider: 'gemini' | 'groq' | 'local';
@@ -142,6 +147,14 @@ export function saveLearningPersonalities(personalities: LearningPersonality[]):
   localStorage.setItem('oxide_deck_learning_personalities', JSON.stringify(cleanPersonalities));
 }
 
+interface CallLLMOptions {
+  /** Enforces structured JSON output at the provider API level where supported */
+  jsonMode?: 'object' | 'array';
+  /** Optional Gemini OpenAPI-subset responseSchema for guaranteed schema-valid JSON */
+  geminiSchema?: Record<string, any>;
+  maxOutputTokens?: number;
+}
+
 async function callLLM(
   task: LLMTask,
   prompt: string,
@@ -149,7 +162,8 @@ async function callLLM(
   imageBase64?: string,
   imageMimeType?: string,
   signal?: AbortSignal,
-  additionalImages?: { base64: string; mimeType: string }[]
+  additionalImages?: { base64: string; mimeType: string }[],
+  options?: CallLLMOptions
 ): Promise<string> {
   const config = getAIConfig();
   const taskConfig = getTaskAIConfig(task);
@@ -202,16 +216,45 @@ async function callLLM(
       });
     }
 
-    const response = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        contents: [{ parts }]
-      }),
-      signal,
-    });
+    const sendGeminiRequest = async (genConfig?: Record<string, any>) =>
+      fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          contents: [{ parts }],
+          ...(genConfig ? { generationConfig: genConfig } : {}),
+        }),
+        signal,
+      });
+
+    let baseGenConfig: Record<string, any> | undefined = options?.jsonMode
+      ? {
+          temperature: 0.2,
+          maxOutputTokens: options.maxOutputTokens || 4096,
+          responseMimeType: 'application/json',
+          ...(options.geminiSchema ? { responseSchema: options.geminiSchema } : {}),
+        }
+      : options?.maxOutputTokens
+        ? { maxOutputTokens: options.maxOutputTokens }
+        : undefined;
+
+    let response = await sendGeminiRequest(baseGenConfig);
+
+    // Graceful fallback if a model variant rejects responseSchema or responseMimeType with HTTP 400
+    if (!response.ok && response.status === 400 && options?.jsonMode) {
+      if (options.geminiSchema) {
+        response = await sendGeminiRequest({
+          temperature: 0.2,
+          maxOutputTokens: options.maxOutputTokens || 4096,
+          responseMimeType: 'application/json',
+        });
+      }
+      if (!response.ok && response.status === 400) {
+        response = await sendGeminiRequest(undefined);
+      }
+    }
 
     if (!response.ok) {
       const errText = await response.text();
@@ -222,7 +265,19 @@ async function callLLM(
     }
 
     const data = await response.json();
-    const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
+    // Gemini 2.5 / 3 thinking models include { thought: true, text: "..." } before the final output part!
+    const candidateParts: any[] = data.candidates?.[0]?.content?.parts || [];
+    const nonThoughtTexts = candidateParts
+      .filter((p: any) => !p?.thought && typeof p?.text === 'string' && p.text.trim().length > 0)
+      .map((p: any) => p.text);
+    const text =
+      nonThoughtTexts.length > 0
+        ? nonThoughtTexts.join('\n')
+        : candidateParts
+            .filter((p: any) => typeof p?.text === 'string')
+            .map((p: any) => p.text)
+            .join('\n');
+
     if (!text) {
       throw new Error("No response text received from Gemini.");
     }
@@ -255,12 +310,24 @@ async function callLLM(
       { role: 'user', content: userContent }
     ];
 
-    const response = await fetch(`${baseUrl}/chat/completions`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ model, messages, temperature: 0.2 }),
-      signal,
-    });
+    const sendGroqRequest = async (useJsonFormat: boolean) =>
+      fetch(`${baseUrl}/chat/completions`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          model,
+          messages,
+          temperature: 0.2,
+          ...(options?.maxOutputTokens ? { max_tokens: options.maxOutputTokens } : {}),
+          ...(useJsonFormat ? { response_format: { type: 'json_object' } } : {}),
+        }),
+        signal,
+      });
+
+    let response = await sendGroqRequest(options?.jsonMode === 'object');
+    if (!response.ok && response.status === 400 && options?.jsonMode === 'object') {
+      response = await sendGroqRequest(false);
+    }
 
     if (!response.ok) {
       const errText = await response.text();
@@ -308,7 +375,12 @@ async function callLLM(
       { role: 'user', content: userContent }
     ];
 
-    const requestBody = JSON.stringify({ model, messages, temperature: 0.2 });
+    const requestBody = JSON.stringify({
+      model,
+      messages,
+      temperature: 0.2,
+      max_tokens: options?.maxOutputTokens || 4096,
+    });
 
     let responseText: string;
     try {
@@ -342,28 +414,231 @@ async function callLLM(
   throw new Error("Unknown AI provider.");
 }
 
-function cleanJson(text: string): string {
-  // Strip out markdown code fences if present
-  let clean = text.trim();
-  if (clean.startsWith('```')) {
-    clean = clean.replace(/^```[a-zA-Z]*\n/, '');
-    clean = clean.replace(/\n```$/, '');
+function stripReasoningAndFences(raw: string): string {
+  let s = (raw || "").trim();
+  // Remove <think>...</think> or <thinking>...</thinking> blocks from reasoning models
+  s = s.replace(/<think(?:ing)?>[\s\S]*?<\/think(?:ing)?>/gi, "").trim();
+  // If an unclosed <think> precedes a fenced code block or JSON brace, drop up to the closing/json start
+  if (/^<think(?:ing)?>/i.test(s)) {
+    const fenceIdx = s.indexOf("```");
+    if (fenceIdx !== -1) {
+      s = s.slice(fenceIdx);
+    }
   }
-  return clean.trim();
+
+  // Extract fenced ```json ... ``` block anywhere in the response if present
+  const fencedMatch = s.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fencedMatch && fencedMatch[1]?.trim()) {
+    return fencedMatch[1].trim();
+  }
+
+  if (s.startsWith("```")) {
+    s = s.replace(/^```[a-zA-Z]*\s*/, "");
+    s = s.replace(/\s*```$/, "");
+  }
+  return s.trim();
+}
+
+function cleanJson(text: string): string {
+  return stripReasoningAndFences(text);
+}
+
+/**
+ * Walks a candidate JSON string character-by-character to:
+ *  - escape literal unescaped newlines/tabs/CRs inside double-quoted string literals,
+ *  - strip // and /* *\/ comments outside string literals,
+ *  - remove trailing commas before } or ],
+ *  - auto-close truncated strings/arrays/objects if output hit maxOutputTokens.
+ */
+function repairJsonCandidate(input: string, closeTruncated = false): string {
+  const src = input
+    .trim()
+    .replace(/^[\u200B-\u200D\uFEFF]+/, "");
+
+  let out = "";
+  let inString = false;
+  let escaped = false;
+  const stack: ("}" | "]")[] = [];
+
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    const next = src[i + 1];
+
+    if (inString) {
+      if (escaped) {
+        out += ch;
+        escaped = false;
+        continue;
+      }
+      if (ch === "\\") {
+        out += ch;
+        escaped = true;
+        continue;
+      }
+      if (ch === '"') {
+        inString = false;
+        out += ch;
+        continue;
+      }
+      if (ch === "\n") {
+        out += "\\n";
+        continue;
+      }
+      if (ch === "\r") {
+        continue;
+      }
+      if (ch === "\t") {
+        out += "\\t";
+        continue;
+      }
+      out += ch;
+    } else {
+      // Strip // single-line comments outside strings
+      if (ch === "/" && next === "/") {
+        while (i < src.length && src[i] !== "\n") i++;
+        continue;
+      }
+      // Strip /* ... */ block comments outside strings
+      if (ch === "/" && next === "*") {
+        i += 2;
+        while (i < src.length && !(src[i] === "*" && src[i + 1] === "/")) i++;
+        i++;
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+        out += ch;
+        continue;
+      }
+      if (ch === "{") {
+        stack.push("}");
+        out += ch;
+        continue;
+      }
+      if (ch === "[") {
+        stack.push("]");
+        out += ch;
+        continue;
+      }
+      if ((ch === "}" || ch === "]") && stack.length > 0) {
+        stack.pop();
+        out += ch;
+        continue;
+      }
+      out += ch;
+    }
+  }
+
+  if (closeTruncated) {
+    if (inString) {
+      out += '"';
+    }
+    // Remove dangling trailing comma or incomplete ": " at truncation boundary
+    out = out.replace(/,\s*$/, "");
+    while (stack.length > 0) {
+      out += stack.pop();
+    }
+  }
+
+  // Remove trailing commas before closing } or ]
+  out = out.replace(/,(\s*[}\]])/g, "$1");
+  return out;
+}
+
+/**
+ * Extracts all balanced {...} or [...] blocks from arbitrary LLM text (ignoring braces inside quotes),
+ * plus any trailing truncated block starting with openChar.
+ */
+function extractBalancedCandidates(
+  rawText: string,
+  openChar: "{" | "[",
+  closeChar: "}" | "]"
+): string[] {
+  const candidates: string[] = [];
+  const cleaned = stripReasoningAndFences(rawText);
+  if (cleaned) candidates.push(cleaned);
+
+  const scanText = (rawText || "").replace(/<think(?:ing)?>[\s\S]*?<\/think(?:ing)?>/gi, "");
+  let depth = 0;
+  let startIdx = -1;
+  let inString = false;
+  let escaped = false;
+
+  for (let i = 0; i < scanText.length; i++) {
+    const ch = scanText[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+
+    if (ch === openChar) {
+      if (depth === 0) startIdx = i;
+      depth++;
+    } else if (ch === closeChar && depth > 0) {
+      depth--;
+      if (depth === 0 && startIdx !== -1) {
+        candidates.push(scanText.slice(startIdx, i + 1));
+        startIdx = -1;
+      }
+    }
+  }
+
+  // If truncated before final closing brace/bracket, add the unclosed tail so repairJsonCandidate(..., true) can close it
+  if (depth > 0 && startIdx !== -1) {
+    candidates.push(scanText.slice(startIdx));
+  }
+
+  // Sort balanced candidates after `cleaned` so larger / later complete blocks win over tiny preamble braces
+  if (candidates.length > 2) {
+    const [first, ...rest] = candidates;
+    rest.sort((a, b) => b.length - a.length);
+    return [first, ...rest];
+  }
+
+  return candidates;
+}
+
+function tryParseJsonCandidates(candidates: string[]): any {
+  for (const cand of candidates) {
+    if (!cand || !cand.trim()) continue;
+    try {
+      return JSON.parse(cand);
+    } catch {
+      // Try repaired syntax (trailing commas, unescaped newlines, comments)
+      try {
+        return JSON.parse(repairJsonCandidate(cand, false));
+      } catch {
+        // Try closing truncated braces/strings
+        try {
+          return JSON.parse(repairJsonCandidate(cand, true));
+        } catch {
+          // continue to next candidate
+        }
+      }
+    }
+  }
+  return undefined;
 }
 
 function parseJsonArrayResponse<T>(responseText: string, invalidFormatMessage: string): T[] {
-  try {
-    const cleaned = cleanJson(responseText);
-    const parsed = JSON.parse(cleaned);
-    if (Array.isArray(parsed)) {
-      return parsed as T[];
-    }
-    throw new Error("Response was not a JSON array.");
-  } catch (e) {
-    console.error("Failed to parse AI response:", responseText, e);
-    throw new Error(invalidFormatMessage);
+  const candidates = extractBalancedCandidates(responseText, "[", "]");
+  const parsed = tryParseJsonCandidates(candidates);
+  if (Array.isArray(parsed)) {
+    return parsed as T[];
   }
+  console.error("Failed to parse AI array response:", responseText);
+  throw new Error(invalidFormatMessage);
 }
 
 /**
@@ -613,7 +888,10 @@ Format:
     try {
       croppedDiagramWebP = await cropWebPImageWithPadding(pageImageWebP, parsed.box_2d as [number, number, number, number], 16, 0.90);
       try {
-        const labelInfo = await detectDiagramLabelsWithAI(croppedDiagramWebP, "image/webp");
+        const labelInfo = await detectDiagramLabelsWithAI(croppedDiagramWebP, "image/webp", undefined, {
+          title: parsed.front?.trim() || searchPrompt,
+          pageText,
+        });
         if (labelInfo.labels.length > 0) {
           detectedDiagramData = serializeDiagramData({ labels: labelInfo.labels });
         }
@@ -1479,6 +1757,20 @@ export interface DetectedDiagramInfo {
   title: string;
   description: string;
   labels: DiagramLabel[];
+  wasAutoFilled?: boolean;
+}
+
+export interface DiagramLabelContextHint {
+  title?: string;
+  notes?: string;
+  pageText?: string;
+  /** Optional boxes already placed on the diagram whose label names are empty or need AI auto-filling */
+  existingBoxes?: {
+    id: string;
+    number: number;
+    text?: string;
+    box_2d: [number, number, number, number];
+  }[];
 }
 
 function normalizeBox2d(raw: any): [number, number, number, number] | null {
@@ -1511,86 +1803,151 @@ function normalizeBox2d(raw: any): [number, number, number, number] | null {
 }
 
 function parseJsonObjectLoose(responseText: string): any {
-  const cleaned = cleanJson(responseText);
-  try {
-    return JSON.parse(cleaned);
-  } catch {
-    const match = cleaned.match(/\{[\s\S]*\}/);
-    if (match) {
-      return JSON.parse(match[0]);
-    }
-    throw new Error("AI response was not valid JSON.");
+  const candidates = extractBalancedCandidates(responseText, "{", "}");
+  const parsed = tryParseJsonCandidates(candidates);
+  if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+    return parsed;
   }
+  // Sometimes a model wraps the single object inside a 1-element JSON array: [{ ... }]
+  const arrCandidates = extractBalancedCandidates(responseText, "[", "]");
+  const parsedArr = tryParseJsonCandidates(arrCandidates);
+  if (Array.isArray(parsedArr) && parsedArr.length > 0 && typeof parsedArr[0] === "object") {
+    return parsedArr[0];
+  }
+  throw new Error("AI response was not valid JSON.");
 }
 
 function parseJsonArrayLoose(responseText: string): any[] {
-  const cleaned = cleanJson(responseText);
-  try {
-    const parsed = JSON.parse(cleaned);
-    if (Array.isArray(parsed)) return parsed;
-    if (parsed && typeof parsed === "object" && Array.isArray(parsed.diagrams)) {
-      return parsed.diagrams;
-    }
-  } catch {
-    // Try extracting the outermost [...] array if model wrapped output in text
-    const arrMatch = cleaned.match(/\[[\s\S]*\]/);
-    if (arrMatch) {
-      const parsed = JSON.parse(arrMatch[0]);
-      if (Array.isArray(parsed)) return parsed;
-    }
+  const arrCandidates = extractBalancedCandidates(responseText, "[", "]");
+  const parsedArr = tryParseJsonCandidates(arrCandidates);
+  if (Array.isArray(parsedArr)) {
+    return parsedArr;
+  }
+  const objCandidates = extractBalancedCandidates(responseText, "{", "}");
+  const parsedObj = tryParseJsonCandidates(objCandidates);
+  if (parsedObj && typeof parsedObj === "object") {
+    if (Array.isArray(parsedObj.diagrams)) return parsedObj.diagrams;
+    if (Array.isArray(parsedObj.items)) return parsedObj.items;
+    if (Array.isArray(parsedObj.results)) return parsedObj.results;
   }
   return [];
 }
 
+function isPlaceholderOrBlankLabel(rawText: string): boolean {
+  const t = rawText.trim();
+  if (!t) return true;
+  // Underscores, question marks, dashes, or "blank" / "empty"
+  if (/^[_\-?.…\s]+$/.test(t)) return true;
+  if (/^(blank|empty|label\s*\d*|part\s*[a-z0-9]*|\?\?+)$/i.test(t)) return true;
+  return false;
+}
+
 /**
- * Inspects a single diagram image and detects its title, summary description, and all text labels
- * with normalized 0..1000 bounding boxes [ymin, xmin, ymax, xmax] tightly covering each label's text.
+ * Inspects a single diagram image and detects its title, summary description, and all part labels
+ * with normalized 0..1000 bounding boxes [ymin, xmin, ymax, xmax].
+ * If the diagram is empty/unlabeled (blank boxes, blank lines, leader arrows without text, single-letter/number
+ * quiz markers like A/B/C or 1/2/3, or a completely unannotated figure), AI automatically infers and fills in
+ * the accurate scientific/educational label names!
  */
 export async function detectDiagramLabelsWithAI(
   imageSource: string,
   explicitMimeType?: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  contextHint?: DiagramLabelContextHint
 ): Promise<DetectedDiagramInfo> {
   let base64 = imageSource;
   let mimeType = explicitMimeType || "image/webp";
 
-  if (imageSource.startsWith("data:") || imageSource.startsWith("media://") || imageSource.startsWith("http") || imageSource.startsWith("asset:")) {
+  if (
+    imageSource.startsWith("data:") ||
+    imageSource.startsWith("media://") ||
+    imageSource.startsWith("http") ||
+    imageSource.startsWith("asset:")
+  ) {
     const resolved = await resolveImageToBase64(imageSource);
     base64 = resolved.base64;
     mimeType = resolved.mimeType;
   }
 
-  const systemPrompt = `You are an expert educational vision AI specialized in scientific, anatomical, engineering, and academic diagrams.
-Analyze the provided diagram image:
+  const hasExistingBoxesToFill =
+    Array.isArray(contextHint?.existingBoxes) &&
+    contextHint!.existingBoxes.some((b) => isPlaceholderOrBlankLabel(b.text || ""));
+
+  const existingBoxesInstruction = hasExistingBoxesToFill
+    ? `\nUSER-MARKED BOXES TO AUTO-FILL:
+The user already marked specific [ymin, xmin, ymax, xmax] boxes on this diagram (some with empty text):
+${JSON.stringify(
+  contextHint!.existingBoxes!.map((b) => ({
+    number: b.number,
+    existingText: b.text || "",
+    box_2d: b.box_2d,
+  }))
+)}
+You MUST include an entry for each of these user-marked boxes (keeping their exact "box_2d" coordinates and preserving any non-empty valid "existingText", while inferring and filling in the accurate part name for every empty/placeholder box with "auto_filled": true). You may also append any additional important labels on the diagram if obvious.`
+    : "";
+
+  const systemPrompt = `You are an expert educational vision AI specialized in scientific, anatomical, geographical, mathematical, engineering, and academic diagrams.
+Analyze the provided diagram image (and any optional surrounding page/title context):
 1. Determine a clear, concise "title" for the diagram.
 2. Write a 1-2 sentence educational "description" summarizing what the diagram illustrates.
-3. Identify every distinct text callout / part label visible on the diagram (exclude the main figure title/caption if possible, focusing on the labeled parts, arrows, organs, components, axes, or stages).
-4. For each label, provide:
-   - "text": Exact text of the label as written on the diagram.
-   - "box_2d": [ymin, xmin, ymax, xmax] using integer coordinates on a 0 to 1000 scale (where [0,0] is top-left and [1000,1000] is bottom-right), tightly covering ONLY the text characters of that label so masking that box hides the word(s) cleanly without hiding the main drawing!
+3. Extract OR AUTO-FILL every part label on the diagram using normalized 0..1000 integer coordinates [ymin, xmin, ymax, xmax] ([0,0] = top-left, [1000,1000] = bottom-right):
+   - CASE A (Already Labeled): If text callouts/labels are printed on the diagram, set "text" to the exact label name, set "box_2d" tightly covering ONLY that label's text characters, and set "auto_filled": false.
+   - CASE B (Empty / Worksheet / Fill-in-the-Blank Diagram): Often diagrams have empty boxes, blank lines (____), leader lines/arrows with no words, question marks, or quiz placeholder markers (like "A", "B", "C" or "1", "2", "3" instead of the actual part name).
+     * NEVER return empty text, underscores, or bare placeholder letters/numbers ("A", "B", "1", "2", "?") as "text"!
+     * Follow each leader line, arrow, blank box, or placeholder marker to the structure/component/process it points to, use your domain knowledge (and optional context) to determine the accurate scientific/educational name of that part, set "text" to that real part name, set "box_2d" over the blank box / blank line / placeholder marker, and set "auto_filled": true!
+   - CASE C (Completely Unannotated Illustration): If the diagram has NO text labels and NO blank boxes/arrows at all, identify the 3 to 8 most important distinct parts/structures visible in the drawing, set "text" to each part's accurate name, place a compact "box_2d" (roughly 40x110 in 0..1000 units) directly on or immediately beside each structure, and set "auto_filled": true!
+   - CASE D (Partially Labeled): If some parts are printed and other boxes/arrows are blank, extract the printed ones ("auto_filled": false) AND infer & fill in all blank ones ("auto_filled": true)!${existingBoxesInstruction}
 
 Output ONLY a valid JSON object (no markdown fences):
 {
   "title": "Diagram Title",
   "description": "Concise explanation of the diagram and its components.",
   "labels": [
-    { "text": "Label Name", "box_2d": [ymin, xmin, ymax, xmax] }
+    { "text": "Accurate Part Name", "box_2d": [ymin, xmin, ymax, xmax], "auto_filled": false }
   ]
 }`;
 
-  const prompt = "Detect the diagram title, summary description, and all text labels with their 0..1000 [ymin, xmin, ymax, xmax] bounding boxes.";
-  const responseText = await callLLM("scan", prompt, systemPrompt, base64, mimeType, signal);
+  const contextLines: string[] = [];
+  if (contextHint?.title?.trim()) contextLines.push(`Known Title/Topic: ${contextHint.title.trim()}`);
+  if (contextHint?.notes?.trim()) contextLines.push(`Notes: ${contextHint.notes.trim()}`);
+  if (contextHint?.pageText?.trim()) {
+    contextLines.push(`Surrounding PDF Page Text (for context):\n${contextHint.pageText.trim().slice(0, 2000)}`);
+  }
+
+  const prompt = `Detect all diagram labels (and automatically infer & fill in any blank/unlabeled boxes, arrows, placeholders, or unannotated parts) with 0..1000 [ymin, xmin, ymax, xmax] bounding boxes.${
+    contextLines.length > 0 ? `\n\n${contextLines.join("\n")}` : ""
+  }`;
+
+  const responseText = await callLLM(
+    "scan",
+    prompt,
+    systemPrompt,
+    base64,
+    mimeType,
+    signal,
+    undefined,
+    { jsonMode: "object", maxOutputTokens: 4096 }
+  );
   const parsed = parseJsonObjectLoose(responseText);
 
   const rawLabels = Array.isArray(parsed?.labels) ? parsed.labels : [];
   const labels: DiagramLabel[] = rawLabels
-    .filter((l: any) => l && typeof l.text === "string" && l.text.trim().length > 0)
+    .filter(
+      (l: any) =>
+        l &&
+        typeof l.text === "string" &&
+        l.text.trim().length > 0 &&
+        !isPlaceholderOrBlankLabel(l.text)
+    )
     .map((l: any, idx: number) => ({
       id: `lbl-${Date.now()}-${idx + 1}`,
       number: idx + 1,
       text: l.text.trim(),
       box_2d: normalizeBox2d(l.box_2d),
+      ...(l.auto_filled ? { auto_filled: true } : {}),
     }));
+
+  const wasAutoFilled = labels.some((l) => Boolean(l.auto_filled));
 
   return {
     title: typeof parsed?.title === "string" && parsed.title.trim() ? parsed.title.trim() : "Diagram",
@@ -1601,6 +1958,7 @@ Output ONLY a valid JSON object (no markdown fences):
         ? `Key labels: ${labels.map((l) => l.text).join(", ")}`
         : "Visual study diagram",
     labels,
+    wasAutoFilled,
   };
 }
 
@@ -1636,11 +1994,11 @@ export async function extractAllDiagramsFromPdfWithAI(
     : "";
 
   const pageDetectSystemPrompt = `You are an expert academic document analyzer with computer vision.
-Examine this PDF page image and identify ALL distinct educational diagrams, figures, charts, graphs, anatomical illustrations, circuits, chemical structures, or visual schemas on the page.
+Examine this PDF page image and identify ALL distinct educational diagrams, figures, charts, graphs, anatomical illustrations, circuits, chemical structures, or visual schemas on the page—INCLUDING blank, unlabeled, or fill-in-the-blank worksheet diagrams!
 Rules:
 - Ignore plain paragraphs of text, tables that are purely text, page headers/footers, decorative borders, and tiny company/school logos.
 - If there are NO diagrams or visual figures on this page, output an empty JSON array: []
-- For each diagram on the page, return its bounding box "box_2d": [ymin, xmin, ymax, xmax] in 0..1000 integer coordinates encompassing the entire diagram AND its callout labels (exclude long paragraph captions underneath if possible).${customNote}
+- For each diagram on the page, return its bounding box "box_2d": [ymin, xmin, ymax, xmax] in 0..1000 integer coordinates encompassing the entire diagram AND its callout labels or blank label boxes/lines (exclude long paragraph captions underneath if possible).${customNote}
 
 Output ONLY a JSON array (no markdown fences):
 [
@@ -1679,7 +2037,9 @@ Output ONLY a JSON array (no markdown fences):
           pageDetectSystemPrompt,
           pageBase64,
           "image/webp",
-          options?.signal
+          options?.signal,
+          undefined,
+          { jsonMode: "array", maxOutputTokens: 4096 }
         );
         successfulPageCalls++;
         detectedOnPage = parseJsonArrayLoose(resp);
@@ -1722,18 +2082,23 @@ Output ONLY a JSON array (no markdown fences):
               : "Extracted PDF diagram";
           let diagramDataJson: string | null = null;
 
-          // Detect precise label mask boxes inside the cropped diagram image
+          // Detect precise label mask boxes inside the cropped diagram image (and auto-fill if blank!)
           try {
             options?.onProgress?.(
               pageNum,
               endP,
               results.length,
-              `Detecting labels inside "${title}" (Page ${pageNum}/${endP})...`
+              `Detecting & auto-filling labels inside "${title}" (Page ${pageNum}/${endP})...`
             );
             const labelInfo = await detectDiagramLabelsWithAI(
               croppedWebP,
               "image/webp",
-              options?.signal
+              options?.signal,
+              {
+                title,
+                notes: description,
+                pageText,
+              }
             );
             if (labelInfo.labels.length > 0) {
               diagramDataJson = serializeDiagramData({ labels: labelInfo.labels });
@@ -1798,37 +2163,41 @@ export interface DiagramEvaluationResult {
 }
 
 /**
- * Uses multimodal Vision AI to evaluate a student's drawn/photographed diagram + re-entered labels
- * against the reference diagram image and canonical label list.
+ * Uses multimodal Vision AI to evaluate a student's drawn/photographed diagram
+ * using STRICTLY 2 pictures:
+ *   - Picture 1: The Reference Notes Diagram image (with any auto-filled worksheet labels composited onto it).
+ *   - Picture 2: The Student's Drawn & Labeled Diagram image (sketch + dragged label callout boxes & pointer arrows, or photographed paper sketch).
  */
 export async function evaluateDrawnDiagramWithAI(params: {
   diagramTitle: string;
-  referenceDescription: string;
   referenceImageUrl: string;
   userDrawingDataUrl: string;
-  expectedLabels: DiagramLabel[];
-  userEnteredLabels: Record<number, string>;
+  expectedLabels?: DiagramLabel[];
   signal?: AbortSignal;
 }): Promise<DiagramEvaluationResult> {
-  const refImg = await resolveImageToBase64(params.referenceImageUrl);
+  // Picture 1: Reference diagram from the notes
+  const refImg = await resolveReferenceDiagramPictureToBase64(
+    params.referenceImageUrl,
+    params.expectedLabels
+  );
+  // Picture 2: Student's drawn + labeled diagram
   const userImg = await resolveImageToBase64(params.userDrawingDataUrl);
 
-  const labelComparisonList = params.expectedLabels.map((lbl) => ({
-    number: lbl.number,
-    expected: lbl.text,
-    studentTyped: (params.userEnteredLabels[lbl.number] || "").trim(),
-  }));
+  const systemPrompt = `You are a supportive yet rigorous educational AI examiner grading a student's recalled diagram from memory by visually comparing ONLY TWO PICTURES:
+- IMAGE 1 (NOTES REFERENCE): The official diagram from the student's notes.
+- IMAGE 2 (STUDENT SUBMISSION): The student's recalled drawing (either sketched on a digital canvas with dragged white/blue label boxes and blue pointer arrows/dots, or drawn & labeled on paper).
 
-  const systemPrompt = `You are a supportive yet rigorous educational AI examiner grading a student's recalled diagram from memory.
-You are given TWO images:
-- IMAGE 1: The official REFERENCE DIAGRAM for "${params.diagramTitle}".
-- IMAGE 2: The STUDENT'S DRAWN DIAGRAM (either sketched on a digital canvas or photographed on paper).
-
- Evaluate:
-1. "drawingScore" (0 to 100): Does the student's sketch capture the key components, structural layout, connections/arrows, and relative positions shown in the reference diagram? Do NOT penalize rough artistic handwriting or imperfect freehand lines—reward conceptual & structural accuracy!
-2. "labelsScore" (0 to 100): Evaluate the student's re-entered label names (and any labels written directly on their drawing) against the expected labels. Accept minor spelling variations or standard scientific synonyms.
-3. "overallScore" (0 to 100): Weighted overall mastery score (if expected labels exist: ~60% drawing structure + ~40% labels; if no expected labels list was provided: 100% drawing + any labels visible in the image).
+GRADING RULES (compare IMAGE 2 strictly against IMAGE 1):
+1. "drawingScore" (0 to 100): Does the student's sketch in IMAGE 2 capture the key components, structural layout, connections/arrows, and relative positions shown in IMAGE 1? Do NOT penalize rough artistic handwriting or imperfect freehand lines—reward conceptual & structural accuracy!
+2. "labelsScore" (0 to 100):
+   - Identify every label / annotated part visible in IMAGE 1 (the notes diagram).
+   - Visually inspect IMAGE 2 to check whether the student included each label (via dragged label boxes + blue pointer arrows/dots, or handwritten labels) AND pointed/placed it on the CORRECT structure in their drawing!
+   - Accept minor spelling variations or standard scientific synonyms.
+   - If a label from IMAGE 1 is missing in IMAGE 2, or if the student wrote the right word in IMAGE 2 but pointed/placed it at the WRONG structure, mark that label's "isMatch": false and explain why in "comment" and "missingOrIncorrect".
+   - If IMAGE 1 has no text labels at all, set "labelsScore" equal to "drawingScore" and "labelResults": [].
+3. "overallScore" (0 to 100): Weighted overall mastery score (~60% drawing structure + ~40% label recall & accurate spatial pointing when IMAGE 1 has labels; 100% drawing structure if IMAGE 1 has no labels).
 4. Set "isCorrect": true if overallScore >= 75, else false.
+5. In "labelResults", include one entry for EVERY label visible in IMAGE 1 so the student can see which labels from their notes they nailed and which ones they missed or mispointed.
 
 Output ONLY a valid JSON object (no markdown fences):
 {
@@ -1836,66 +2205,146 @@ Output ONLY a valid JSON object (no markdown fences):
   "drawingScore": 82,
   "labelsScore": 90,
   "isCorrect": true,
-  "feedback": "2-3 encouraging, specific sentences summarizing how well they drew and labeled the diagram.",
-  "strengths": ["Specific structural part or connection drawn accurately"],
-  "missingOrIncorrect": ["Specific missing component, arrow direction, or mislabeled part to fix next time"],
+  "feedback": "2-3 encouraging, specific sentences comparing their drawing and placed labels against the notes diagram.",
+  "strengths": ["Specific structural part, connection, or accurately pointed label"],
+  "missingOrIncorrect": ["Specific missing component, missing label, or label pointed at the wrong part"],
   "labelResults": [
     {
       "number": 1,
-      "expected": "Expected Label",
-      "userTyped": "Student Typed Label",
+      "expected": "Label from Notes (IMAGE 1)",
+      "userTyped": "Matching Label seen on Student Drawing (IMAGE 2) or empty string if missing",
       "isMatch": true,
-      "comment": "Brief note if wrong or synonym"
+      "comment": "Brief note on spatial pointer accuracy, synonym, or why missing/misplaced"
     }
   ]
 }`;
 
-  const prompt = `Diagram Title: "${params.diagramTitle}"
-Reference Notes: "${params.referenceDescription}"
-Expected Labels vs Student's Re-entered Labels:
-${labelComparisonList.length > 0 ? JSON.stringify(labelComparisonList, null, 2) : "(No pre-indexed label list — inspect labels visible on Image 1 vs Image 2)"}
+  const prompt = `Visually compare IMAGE 2 (the student's drawn & labeled diagram) directly against IMAGE 1 (the reference diagram from the notes for "${params.diagramTitle}") using ONLY these 2 pictures, and return the JSON evaluation.`;
 
-Compare IMAGE 1 (Reference) and IMAGE 2 (Student Drawing) and return the JSON evaluation.`;
+  const diagramEvalGeminiSchema = {
+    type: "OBJECT",
+    properties: {
+      overallScore: { type: "INTEGER" },
+      drawingScore: { type: "INTEGER" },
+      labelsScore: { type: "INTEGER" },
+      isCorrect: { type: "BOOLEAN" },
+      feedback: { type: "STRING" },
+      strengths: { type: "ARRAY", items: { type: "STRING" } },
+      missingOrIncorrect: { type: "ARRAY", items: { type: "STRING" } },
+      labelResults: {
+        type: "ARRAY",
+        items: {
+          type: "OBJECT",
+          properties: {
+            number: { type: "INTEGER" },
+            expected: { type: "STRING" },
+            userTyped: { type: "STRING" },
+            isMatch: { type: "BOOLEAN" },
+            comment: { type: "STRING" },
+          },
+          required: ["number", "expected", "userTyped", "isMatch"],
+        },
+      },
+    },
+    required: [
+      "overallScore",
+      "drawingScore",
+      "labelsScore",
+      "isCorrect",
+      "feedback",
+      "strengths",
+      "missingOrIncorrect",
+      "labelResults",
+    ],
+  };
 
-  const responseText = await callLLM(
-    "validate",
-    prompt,
-    systemPrompt,
-    refImg.base64,
-    refImg.mimeType,
-    params.signal,
-    [userImg]
-  );
+  let parsed: any = null;
+  let lastRawText = "";
 
-  const parsed = parseJsonObjectLoose(responseText);
-  const clamp = (v: any, fallback: number) =>
-    typeof v === "number" && Number.isFinite(v) ? Math.max(0, Math.min(100, Math.round(v))) : fallback;
+  // Up to 2 attempts: constrained JSON mode first, plus 1 automatic strict-JSON retry if a local/non-constrained VLM returned unparseable output
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const attemptPrompt =
+      attempt === 0
+        ? prompt
+        : `${prompt}\n\nCRITICAL: Your entire response MUST be a single valid RFC8259 JSON object starting with { and ending with }. Do NOT output markdown fences, thoughts, or any prose outside the JSON object.`;
+
+    lastRawText = await callLLM(
+      "validate",
+      attemptPrompt,
+      systemPrompt,
+      refImg.base64,
+      refImg.mimeType,
+      params.signal,
+      [userImg],
+      {
+        jsonMode: "object",
+        geminiSchema: diagramEvalGeminiSchema,
+        maxOutputTokens: 4096,
+      }
+    );
+
+    try {
+      parsed = parseJsonObjectLoose(lastRawText);
+      if (parsed && typeof parsed === "object") {
+        break;
+      }
+    } catch (parseErr) {
+      console.warn(`Diagram AI JSON parse attempt ${attempt + 1} failed:`, parseErr, lastRawText);
+    }
+  }
+
+  // Last-resort prose salvage if a small local VLM replied in plain English despite both JSON prompts
+  if (!parsed || typeof parsed !== "object") {
+    const plain = stripReasoningAndFences(lastRawText);
+    const pctMatch = plain.match(/(\d{1,3})\s*(?:%|\/\s*100)/);
+    const scoreGuess = pctMatch ? Math.max(0, Math.min(100, Number(pctMatch[1]))) : 70;
+    parsed = {
+      overallScore: scoreGuess,
+      drawingScore: scoreGuess,
+      labelsScore: scoreGuess,
+      isCorrect: scoreGuess >= 75,
+      feedback: plain.slice(0, 360) || "AI finished comparing your drawing against the reference diagram.",
+      strengths: [],
+      missingOrIncorrect: [],
+      labelResults: [],
+    };
+  }
+
+  const parseNum = (v: any): number | undefined => {
+    if (typeof v === "number" && Number.isFinite(v)) return v;
+    if (typeof v === "string") {
+      const m = v.match(/-?\d+(\.\d+)?/);
+      if (m) return Number(m[0]);
+    }
+    return undefined;
+  };
+  const clamp = (v: any, fallback: number) => {
+    const n = parseNum(v);
+    return n !== undefined ? Math.max(0, Math.min(100, Math.round(n))) : fallback;
+  };
 
   const drawingScore = clamp(parsed?.drawingScore, 70);
   const labelsScore = clamp(parsed?.labelsScore, drawingScore);
+
+  const labelResults: DiagramLabelCheckItem[] = Array.isArray(parsed?.labelResults)
+    ? parsed.labelResults
+        .filter((r: any) => r && typeof r.expected === "string" && r.expected.trim().length > 0)
+        .map((r: any, idx: number) => ({
+          number: typeof r.number === "number" && Number.isFinite(r.number) ? r.number : idx + 1,
+          expected: r.expected.trim(),
+          userTyped: typeof r.userTyped === "string" ? r.userTyped.trim() : "",
+          isMatch: Boolean(r.isMatch),
+          comment:
+            typeof r.comment === "string" && r.comment.trim().length > 0
+              ? r.comment.trim()
+              : undefined,
+        }))
+    : [];
+
   const overallScore = clamp(
     parsed?.overallScore,
-    params.expectedLabels.length > 0 ? Math.round(drawingScore * 0.6 + labelsScore * 0.4) : drawingScore
+    labelResults.length > 0 ? Math.round(drawingScore * 0.6 + labelsScore * 0.4) : drawingScore
   );
-
-  const labelResults: DiagramLabelCheckItem[] = params.expectedLabels.map((lbl) => {
-    const aiItem = Array.isArray(parsed?.labelResults)
-      ? parsed.labelResults.find((r: any) => Number(r?.number) === lbl.number)
-      : null;
-    const typed = (params.userEnteredLabels[lbl.number] || "").trim();
-    const simpleMatch =
-      typed.length > 0 &&
-      typed.toLowerCase().replace(/[^a-z0-9]/g, "") ===
-        lbl.text.toLowerCase().replace(/[^a-z0-9]/g, "");
-
-    return {
-      number: lbl.number,
-      expected: lbl.text,
-      userTyped: typed,
-      isMatch: typeof aiItem?.isMatch === "boolean" ? aiItem.isMatch : simpleMatch,
-      comment: typeof aiItem?.comment === "string" ? aiItem.comment : undefined,
-    };
-  });
 
   return {
     overallScore,
@@ -1905,7 +2354,7 @@ Compare IMAGE 1 (Reference) and IMAGE 2 (Student Drawing) and return the JSON ev
     feedback:
       typeof parsed?.feedback === "string" && parsed.feedback.trim()
         ? parsed.feedback.trim()
-        : "AI finished checking your diagram against the reference.",
+        : "AI finished comparing your drawing against the reference diagram.",
     strengths: Array.isArray(parsed?.strengths)
       ? parsed.strengths.filter((s: any) => typeof s === "string" && s.trim())
       : [],

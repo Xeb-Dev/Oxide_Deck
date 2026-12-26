@@ -1,7 +1,7 @@
 /**
  * Text algorithms for Oxide Deck Memorize Game Mode:
  * - Tokenization (words, punctuation, whitespace)
- * - Vanishing cloze mask generation (Level 1..5)
+ * - Vanishing Ladder cloze mask generation (Level 1..6)
  * - First-letter mnemonic transformation
  * - Keyword salience detection
  * - Verbatim diff comparison (Levenshtein distance, sequence alignment)
@@ -21,7 +21,27 @@ export interface TextToken {
   isFollowedByNewline?: boolean;
 }
 
-export type VanishingLevel = 1 | 2 | 3 | 4 | 5;
+export type VanishingLevel = 1 | 2 | 3 | 4 | 5 | 6;
+
+export const VANISHING_LADDER_LEVELS: readonly VanishingLevel[] = [1, 2, 3, 4, 5, 6];
+
+export const VANISHING_LADDER_LABELS: Record<VanishingLevel, string> = {
+  1: "1. Full Read",
+  2: "2. 25% Vanished",
+  3: "3. 50% Vanished",
+  4: "4. First-Letter",
+  5: "5. Ghost",
+  6: "6. Blind Ghost",
+};
+
+export const VANISHING_LADDER_DESCRIPTIONS: Record<VanishingLevel, string> = {
+  1: "All words visible for guided reading and typing",
+  2: "25% of key words hidden with exact letter-count blanks",
+  3: "50% of words hidden with exact letter-count blanks",
+  4: "Every word reduced to its first letter and letter-count blanks",
+  5: "Ghost: 100% of words hidden with exact letter-count blanks",
+  6: "Blind Ghost: 100% of words and word lengths hidden",
+};
 
 const COMMON_STOP_WORDS = new Set([
   "a", "an", "the", "and", "or", "but", "if", "then", "else", "when", "at",
@@ -289,11 +309,12 @@ export function chunkPassage(text: string): string[] {
 
 /**
  * Determines whether a word token should be hidden given a VanishingLevel.
- * Level 1: 100% visible
+ * Level 1: 100% visible (Full Read)
  * Level 2: 25% hidden (high salience words)
  * Level 3: 50% hidden (alternating words)
  * Level 4: First-letter mnemonic mode (all words show first letter only)
- * Level 5: 100% hidden (ghost mode)
+ * Level 5: 100% hidden with character-length underscores (Ghost)
+ * Level 6: 100% hidden with uniform length-obscured placeholders (Blind Ghost)
  */
 export function isTokenHiddenAtLevel(
   token: TextToken,
@@ -317,7 +338,8 @@ export function isTokenHiddenAtLevel(
       // First-letter mode: structurally hidden, but first letter will be rendered
       return true;
     case 5:
-      // 100% hidden
+    case 6:
+      // 100% hidden (Ghost & Blind Ghost)
       return true;
     default:
       return false;
@@ -522,3 +544,213 @@ export function analyzeVerbatimDiff(
     matchedWords: Math.round(matchedCount),
   };
 }
+
+export interface ExtremeSimilarityAnalysis {
+  /** Blended 0..100 similarity score combining sequence recall, unordered concept recall, keyword overlap, and fuzzy character similarity */
+  similarityPct: number;
+  /** Ordered sequence alignment accuracy (0..100) from analyzeVerbatimDiff */
+  verbatimPct: number;
+  /** Salient keyword recall accuracy (0..100) — ignores stop words & allows paraphrased word order */
+  keywordRecallPct: number;
+  /** Unordered bag-of-words F1 concept overlap (0..100) with fuzzy typo matching */
+  conceptOverlapPct: number;
+  /** Character-level Sørensen–Dice bigram similarity (0..100) */
+  charSimilarityPct: number;
+  /** True when similarityPct >= thresholdPct */
+  passed: boolean;
+  /** Effective passing threshold (e.g. 80) */
+  thresholdPct: number;
+  /** Salient keywords the user successfully included */
+  matchedKeywords: string[];
+  /** Salient keywords from the target definition that were missed */
+  missingKeywords: string[];
+  /** Full token-by-token alignment against the target definition */
+  diff: VerbatimDiffAnalysis;
+}
+
+function computeBigramDiceSimilarity(a: string, b: string): number {
+  const s1 = a.replace(/\s+/g, " ").trim();
+  const s2 = b.replace(/\s+/g, " ").trim();
+  if (!s1 && !s2) return 100;
+  if (!s1 || !s2) return 0;
+  if (s1 === s2) return 100;
+  if (s1.length < 2 || s2.length < 2) {
+    return s1 === s2 ? 100 : 0;
+  }
+
+  const bigrams1 = new Map<string, number>();
+  for (let i = 0; i < s1.length - 1; i++) {
+    const bg = s1.slice(i, i + 2);
+    bigrams1.set(bg, (bigrams1.get(bg) || 0) + 1);
+  }
+
+  let intersection = 0;
+  for (let i = 0; i < s2.length - 1; i++) {
+    const bg = s2.slice(i, i + 2);
+    const count = bigrams1.get(bg) || 0;
+    if (count > 0) {
+      intersection++;
+      bigrams1.set(bg, count - 1);
+    }
+  }
+
+  const totalBigrams = s1.length - 1 + (s2.length - 1);
+  return Math.round(Math.min(100, Math.max(0, ((2 * intersection) / totalBigrams) * 100)));
+}
+
+function areWordsFuzzyEqual(expectedNorm: string, candidateNorm: string): boolean {
+  if (!expectedNorm || !candidateNorm) return false;
+  if (expectedNorm === candidateNorm) return true;
+  // Stem / morphological prefix tolerance for longer terms (e.g. "oxidize" vs "oxidized", "diffusion" vs "diffuses")
+  if (expectedNorm.length >= 6 && candidateNorm.length >= 6) {
+    const minLen = Math.min(expectedNorm.length, candidateNorm.length);
+    const maxLen = Math.max(expectedNorm.length, candidateNorm.length);
+    if (maxLen - minLen <= 3 && expectedNorm.slice(0, minLen - 1) === candidateNorm.slice(0, minLen - 1)) {
+      return true;
+    }
+  }
+  const dist = levenshteinDistance(expectedNorm, candidateNorm, true);
+  if (expectedNorm.length >= 6 && dist <= 2) return true;
+  if (expectedNorm.length >= 3 && dist <= 1) return true;
+  return false;
+}
+
+/**
+ * Evaluates freehand no-help definition recall ("Extreme Mode").
+ * Combines ordered sequence diff, unordered salient-keyword coverage, bag-of-words F1 overlap,
+ * and character bigram Dice similarity so both verbatim definitions and close re-orderings/typos
+ * receive an accurate, transparent 0..100% similarity score.
+ */
+export function evaluateExtremeRecallSimilarity(
+  targetText: string,
+  userText: string,
+  options: WordMatchOptions = { forgivingAccents: true, ignorePunctuation: true, caseSensitive: false },
+  thresholdPct: number = 80
+): ExtremeSimilarityAnalysis {
+  const opts: WordMatchOptions = {
+    forgivingAccents: options.forgivingAccents ?? true,
+    ignorePunctuation: options.ignorePunctuation ?? true,
+    caseSensitive: options.caseSensitive ?? false,
+  };
+
+  const diff = analyzeVerbatimDiff(targetText, userText, opts);
+  const targetWordTokens = tokenizeText(targetText).filter((t) => t.isWord);
+  const userWordTokens = tokenizeText(userText).filter((t) => t.isWord);
+
+  if (userWordTokens.length === 0 || targetWordTokens.length === 0) {
+    const missingKw = Array.from(
+      new Set(targetWordTokens.filter((t) => t.isKeyword).map((t) => t.cleanWord))
+    );
+    return {
+      similarityPct: 0,
+      verbatimPct: 0,
+      keywordRecallPct: 0,
+      conceptOverlapPct: 0,
+      charSimilarityPct: 0,
+      passed: false,
+      thresholdPct,
+      matchedKeywords: [],
+      missingKeywords: missingKw,
+      diff,
+    };
+  }
+
+  const normToken = (t: TextToken) =>
+    normalizeTextForMatch(opts.ignorePunctuation === false ? t.original : t.cleanWord, opts);
+
+  const targetNorms = targetWordTokens.map(normToken);
+  const userNorms = userWordTokens.map(normToken);
+
+  // 1. Unordered bag-of-words fuzzy recall & precision (F1)
+  const usedUserIndices = new Set<number>();
+  let unorderedMatched = 0;
+
+  for (let i = 0; i < targetNorms.length; i++) {
+    const tn = targetNorms[i];
+    // Prefer exact match first
+    let matchIdx = userNorms.findIndex((un, idx) => !usedUserIndices.has(idx) && un === tn);
+    if (matchIdx === -1) {
+      matchIdx = userNorms.findIndex(
+        (un, idx) => !usedUserIndices.has(idx) && areWordsFuzzyEqual(tn, un)
+      );
+    }
+    if (matchIdx !== -1) {
+      usedUserIndices.add(matchIdx);
+      unorderedMatched += userNorms[matchIdx] === tn ? 1 : 0.85;
+    }
+  }
+
+  const unorderedRecall = unorderedMatched / Math.max(1, targetNorms.length);
+  const unorderedPrecision = unorderedMatched / Math.max(1, userNorms.length);
+  const unorderedF1 =
+    unorderedRecall + unorderedPrecision > 0
+      ? (2 * unorderedRecall * unorderedPrecision) / (unorderedRecall + unorderedPrecision)
+      : 0;
+  const conceptOverlapPct = Math.round(Math.min(100, Math.max(0, unorderedF1 * 100)));
+
+  // 2. Unordered Salient Keyword Recall (key concepts present even if sentence structure shifted)
+  const targetKeywords = targetWordTokens.filter((t) => t.isKeyword);
+  const matchedKeywordsSet = new Set<string>();
+  const missingKeywordsSet = new Set<string>();
+  let matchedKwScore = 0;
+
+  if (targetKeywords.length > 0) {
+    const usedKwUserIdx = new Set<number>();
+    for (const kw of targetKeywords) {
+      const kwNorm = normToken(kw);
+      let idx = userNorms.findIndex((un, uIdx) => !usedKwUserIdx.has(uIdx) && un === kwNorm);
+      let weight = 1;
+      if (idx === -1) {
+        idx = userNorms.findIndex(
+          (un, uIdx) => !usedKwUserIdx.has(uIdx) && areWordsFuzzyEqual(kwNorm, un)
+        );
+        weight = 0.85;
+      }
+      if (idx !== -1) {
+        usedKwUserIdx.add(idx);
+        matchedKwScore += weight;
+        matchedKeywordsSet.add(kw.cleanWord);
+      } else if (!matchedKeywordsSet.has(kw.cleanWord)) {
+        missingKeywordsSet.add(kw.cleanWord);
+      }
+    }
+  }
+
+  const keywordRecallPct =
+    targetKeywords.length > 0
+      ? Math.round(Math.min(100, Math.max(0, (matchedKwScore / targetKeywords.length) * 100)))
+      : conceptOverlapPct;
+
+  // 3. Normalized character bigram Sørensen–Dice similarity
+  const charSimilarityPct = computeBigramDiceSimilarity(
+    targetNorms.join(" "),
+    userNorms.join(" ")
+  );
+
+  // 4. Composite Extreme Recall Similarity Score:
+  // Rewards exact verbatim alignment highest, while giving fair credit when all key concepts are
+  // recalled accurately in slightly transposed order or with minor morphological variation.
+  const compositeRaw =
+    diff.accuracyPct * 0.35 +
+    keywordRecallPct * 0.30 +
+    conceptOverlapPct * 0.20 +
+    charSimilarityPct * 0.15;
+
+  const similarityPct = diff.isPerfect
+    ? 100
+    : Math.round(Math.min(100, Math.max(diff.accuracyPct, compositeRaw)));
+
+  return {
+    similarityPct,
+    verbatimPct: diff.accuracyPct,
+    keywordRecallPct,
+    conceptOverlapPct,
+    charSimilarityPct,
+    passed: similarityPct >= thresholdPct,
+    thresholdPct,
+    matchedKeywords: Array.from(matchedKeywordsSet),
+    missingKeywords: Array.from(missingKeywordsSet),
+    diff,
+  };
+}
+

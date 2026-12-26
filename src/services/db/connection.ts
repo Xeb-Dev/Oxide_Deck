@@ -29,6 +29,9 @@ export async function getDB(): Promise<Database> {
         if (!cardCols.some((c) => c.name === "diagram_data")) {
           await db.execute("ALTER TABLE flashcards ADD COLUMN diagram_data TEXT");
         }
+        if (!cardCols.some((c) => c.name === "memorize_data")) {
+          await db.execute("ALTER TABLE flashcards ADD COLUMN memorize_data TEXT");
+        }
       } catch (e) {
         logger.warn("Database", "Could not verify diagram schema columns", e);
       }

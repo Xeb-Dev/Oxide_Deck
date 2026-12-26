@@ -164,6 +164,27 @@ pub fn merge_sync_packages(local: SyncPackage, remote: SyncPackage) -> SyncPacka
                 let rem_updated = rem.updated_at.as_deref().unwrap_or(&rem.created_at);
                 let content_source = if rem_updated > loc_updated { rem } else { loc };
 
+                let extract_memorize_ts = |raw: &Option<String>| -> String {
+                    raw.as_deref()
+                        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                        .and_then(|v| v.get("lastMemorizeAt").and_then(|t| t.as_str()).map(|t| t.to_string()))
+                        .unwrap_or_default()
+                };
+                let loc_mem_ts = extract_memorize_ts(&loc.memorize_data);
+                let rem_mem_ts = extract_memorize_ts(&rem.memorize_data);
+                let merged_memorize_data = match (&loc.memorize_data, &rem.memorize_data) {
+                    (Some(_), Some(_)) => {
+                        if rem_mem_ts > loc_mem_ts {
+                            rem.memorize_data.clone()
+                        } else {
+                            loc.memorize_data.clone()
+                        }
+                    }
+                    (Some(l), None) => Some(l.clone()),
+                    (None, Some(r)) => Some(r.clone()),
+                    (None, None) => None,
+                };
+
                 card_map.insert(
                     id.clone(),
                     Flashcard {
@@ -189,6 +210,7 @@ pub fn merge_sync_packages(local: SyncPackage, remote: SyncPackage) -> SyncPacka
                         front_image_url: content_source.front_image_url.clone().or(loc.front_image_url.clone()),
                         back_image_url: content_source.back_image_url.clone().or(loc.back_image_url.clone()),
                         diagram_data: content_source.diagram_data.clone().or(loc.diagram_data.clone()),
+                        memorize_data: merged_memorize_data,
                         updated_at: Some(std::cmp::max(loc_updated, rem_updated).to_string()),
                     },
                 );
@@ -475,6 +497,7 @@ mod tests {
             front_image_url: None,
             back_image_url: None,
             diagram_data: None,
+            memorize_data: None,
             updated_at: Some("2026-09-01T10:00:00Z".to_string()),
         };
 
@@ -523,6 +546,7 @@ mod tests {
             front_image_url: None,
             back_image_url: None,
             diagram_data: None,
+            memorize_data: None,
             updated_at: None,
         };
 

@@ -149,7 +149,7 @@ export default function DiagramModePromptModal({
               </div>
               <div style={{ fontWeight: 700, fontSize: "1rem" }}>✏️ The Drawing (+ Labels)</div>
               <div style={{ fontSize: "0.82rem", color: "var(--text-secondary)", lineHeight: 1.45 }}>
-                Draw the diagram on-screen or snap a picture of your hand-drawn sketch, re-enter the labels, and have Vision AI verify your drawing!
+                Draw the diagram on-screen (and drag labels onto your sketch) or snap a photo of your paper drawing, and have Vision AI compare it against your notes!
               </div>
             </button>
           </div>

@@ -12,16 +12,23 @@ import {
   Volume2,
   Sparkles,
   Zap,
+  Flame,
   Shuffle,
   ArrowLeftRight,
 } from "lucide-react";
 import { Flashcard } from "../../services/db";
+import { classifyCardKnowledge } from "../../services/memorizeMastery";
 import { MemorizeModeType } from "./MemorizeLauncher";
 import {
   MemorizeSessionSettings,
   DEFAULT_MEMORIZE_SETTINGS,
   saveMemorizeSettings,
 } from "../../services/memorizeSettings";
+import {
+  VANISHING_LADDER_LEVELS,
+  VANISHING_LADDER_LABELS,
+  VANISHING_LADDER_DESCRIPTIONS,
+} from "../../utils/memorizeDiff";
 
 interface MemorizeConfigModalProps {
   isOpen: boolean;
@@ -59,24 +66,25 @@ export default function MemorizeConfigModal({
     }
   }, [isOpen, initialMode, initialSettings]);
 
-  // Calculate counts for unlearned and struggling cards
+  // Calculate live active-recall knowledge tiers (New, Struggling/Due, Developing, Strong)
   const stats = useMemo(() => {
     if (!deckCards || deckCards.length === 0) {
-      return { unlearnedCount: 0, strugglingCount: 0, masteredCount: 0 };
+      return { unlearnedCount: 0, strugglingCount: 0, developingCount: 0, masteredCount: 0 };
     }
     let unlearned = 0;
     let struggling = 0;
+    let developing = 0;
     let mastered = 0;
+    const now = new Date();
 
     deckCards.forEach((card) => {
-      // 0=New, 1=Learning, 2=Review, 3=Relearning
-      const isNew = card.state === 0 || (card.reps === 0 && !card.last_review);
-      const isStruggling = (card.lapses && card.lapses > 0) || card.state === 1 || card.state === 3 || card.difficulty >= 6.5;
-
-      if (isNew) {
+      const info = classifyCardKnowledge(card, now);
+      if (info.tier === "new") {
         unlearned++;
-      } else if (isStruggling) {
+      } else if (info.tier === "struggling") {
         struggling++;
+      } else if (info.tier === "developing") {
+        developing++;
       } else {
         mastered++;
       }
@@ -85,6 +93,7 @@ export default function MemorizeConfigModal({
     return {
       unlearnedCount: unlearned,
       strugglingCount: struggling,
+      developingCount: developing,
       masteredCount: mastered,
     };
   }, [deckCards]);
@@ -117,11 +126,12 @@ export default function MemorizeConfigModal({
     let baseCount = totalAvailableItems;
     if (deckCards.length > 0) {
       if (settings.focusScope === "unlearned_and_struggling") {
-        baseCount = Math.max(1, stats.unlearnedCount + stats.strugglingCount);
+        const activeTarget = stats.unlearnedCount + stats.strugglingCount + stats.developingCount;
+        baseCount = activeTarget > 0 ? activeTarget : totalAvailableItems;
       } else if (settings.focusScope === "struggling_only") {
-        baseCount = Math.max(1, stats.strugglingCount);
+        baseCount = stats.strugglingCount > 0 ? stats.strugglingCount : totalAvailableItems;
       } else if (settings.focusScope === "new_only") {
-        baseCount = Math.max(1, stats.unlearnedCount);
+        baseCount = stats.unlearnedCount > 0 ? stats.unlearnedCount : totalAvailableItems;
       }
     }
 
@@ -258,7 +268,7 @@ export default function MemorizeConfigModal({
                     }`}
                     onClick={() => updateSetting("focusScope", "unlearned_and_struggling")}
                   >
-                    🎯 Unlearned & Struggling ({stats.unlearnedCount + stats.strugglingCount})
+                    🎯 Unmastered & Due ({stats.unlearnedCount + stats.strugglingCount + stats.developingCount})
                   </button>
                   <button
                     type="button"
@@ -267,7 +277,7 @@ export default function MemorizeConfigModal({
                     }`}
                     onClick={() => updateSetting("focusScope", "struggling_only")}
                   >
-                    ⚠️ Struggling Only ({stats.strugglingCount})
+                    ⚠️ Struggling & Overdue ({stats.strugglingCount})
                   </button>
                   <button
                     type="button"
@@ -279,11 +289,11 @@ export default function MemorizeConfigModal({
                 </div>
                 <p className="config-field-note">
                   {settings.focusScope === "all" &&
-                    "Includes all cards in the deck regardless of past review performance."}
+                    "Includes all cards in the deck (ordered by Smart Priority when selected below)."}
                   {settings.focusScope === "unlearned_and_struggling" &&
-                    "Concentrates on cards you haven't reviewed yet, or where you had previous lapses or high difficulty."}
+                    "Focuses on new, struggling, overdue, and still-developing cards—skipping definitions you already know cold (falls back to full deck if all are strong)."}
                   {settings.focusScope === "struggling_only" &&
-                    "Isolates only cards with recorded mistakes or high memory difficulty."}
+                    "Isolates cards where you recently needed hints, had low word-for-word mastery, or whose FSRS retention has decayed."}
                   {settings.focusScope === "new_only" &&
                     "Includes only brand new cards that have 0 reviews."}
                 </p>
@@ -293,10 +303,10 @@ export default function MemorizeConfigModal({
               <div className="config-section">
                 <div className="config-toggle-row">
                   <div className="config-toggle-text">
-                    <span className="config-toggle-label">Adaptive Mastery Loop</span>
+                    <span className="config-toggle-label">Adaptive Mastery Loop (No-Hint Rule)</span>
                     <span className="config-toggle-desc">
-                      Items answered right on the 1st attempt are retired immediately. Missed,
-                      skipped, or hinted items are re-queued dynamically until mastered.
+                      Completing a card without using a Hint counts as remembered—regardless of typos.
+                      Hinted cards are re-tested until recalled cleanly without hints.
                     </span>
                   </div>
                   <label className="config-switch">
@@ -310,26 +320,73 @@ export default function MemorizeConfigModal({
                 </div>
 
                 {settings.adaptiveMastery && (
-                  <div className="config-sub-setting">
-                    <span className="config-sub-label">Mastery Target:</span>
-                    <div className="segmented-pill-group small">
-                      <button
-                        type="button"
-                        className={`segmented-pill ${settings.masteryTarget === 1 ? "active" : ""}`}
-                        onClick={() => updateSetting("masteryTarget", 1)}
-                      >
-                        1 Clean Recall
-                      </button>
-                      <button
-                        type="button"
-                        className={`segmented-pill ${settings.masteryTarget === 2 ? "active" : ""}`}
-                        onClick={() => updateSetting("masteryTarget", 2)}
-                      >
-                        2 Consecutive Clean Recalls
-                      </button>
+                  <div style={{ display: "flex", flexDirection: "column", gap: "10px", marginTop: "8px" }}>
+                    <div className="config-sub-setting">
+                      <span className="config-sub-label">When Hinted Cards Reappear:</span>
+                      <div className="segmented-pill-group small">
+                        <button
+                          type="button"
+                          className={`segmented-pill ${
+                            settings.requeueStrategy === "round_waves" ? "active" : ""
+                          }`}
+                          onClick={() => updateSetting("requeueStrategy", "round_waves")}
+                        >
+                          🌊 Round 2 Wave (After Unseen Cards)
+                        </button>
+                        <button
+                          type="button"
+                          className={`segmented-pill ${
+                            settings.requeueStrategy === "wide_spaced" ? "active" : ""
+                          }`}
+                          onClick={() => updateSetting("requeueStrategy", "wide_spaced")}
+                        >
+                          📏 Wide Spaced Gap (6+ Cards Later)
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="config-sub-setting">
+                      <span className="config-sub-label">Mastery Target:</span>
+                      <div className="segmented-pill-group small">
+                        <button
+                          type="button"
+                          className={`segmented-pill ${settings.masteryTarget === 1 ? "active" : ""}`}
+                          onClick={() => updateSetting("masteryTarget", 1)}
+                        >
+                          1 No-Hint Recall
+                        </button>
+                        <button
+                          type="button"
+                          className={`segmented-pill ${settings.masteryTarget === 2 ? "active" : ""}`}
+                          onClick={() => updateSetting("masteryTarget", 2)}
+                        >
+                          2 Consecutive No-Hint Recalls
+                        </button>
+                      </div>
                     </div>
                   </div>
                 )}
+              </div>
+
+              {/* Auto-Adjust Starting Vanishing Ladder Level */}
+              <div className="config-section">
+                <div className="config-toggle-row">
+                  <div className="config-toggle-text">
+                    <span className="config-toggle-label">Adaptive Vanishing Ladder Level</span>
+                    <span className="config-toggle-desc">
+                      Automatically starts weak/new cards on lower Vanishing Ladder steps (Level 1–2) while jumping
+                      well-known definitions straight to Ghost / Blind Ghost verification (Level 5–6).
+                    </span>
+                  </div>
+                  <label className="config-switch">
+                    <input
+                      type="checkbox"
+                      checked={settings.adaptiveScaffolding}
+                      onChange={(e) => updateSetting("adaptiveScaffolding", e.target.checked)}
+                    />
+                    <span className="config-slider"></span>
+                  </label>
+                </div>
               </div>
 
               {/* Spaced Repetition (FSRS) Integration */}
@@ -407,6 +464,13 @@ export default function MemorizeConfigModal({
                 <div className="config-section">
                   <div className="config-section-title">Queue Order</div>
                   <div className="segmented-pill-group vertical">
+                    <button
+                      type="button"
+                      className={`segmented-pill ${settings.cardOrder === "smart_priority" ? "active" : ""}`}
+                      onClick={() => updateSetting("cardOrder", "smart_priority")}
+                    >
+                      🎯 Smart Priority (Weak & Due First)
+                    </button>
                     <button
                       type="button"
                       className={`segmented-pill ${settings.cardOrder === "shuffled" ? "active" : ""}`}
@@ -521,6 +585,78 @@ export default function MemorizeConfigModal({
           {/* TAB 3: RULES & STRICTNESS */}
           {activeTab === "rules" && (
             <div className="config-panel">
+              <div
+                className="config-section"
+                style={{
+                  border: settings.extremeMode
+                    ? "1.5px solid rgba(225, 29, 72, 0.45)"
+                    : undefined,
+                  backgroundColor: settings.extremeMode
+                    ? "rgba(225, 29, 72, 0.04)"
+                    : undefined,
+                  borderRadius: settings.extremeMode ? "10px" : undefined,
+                  padding: settings.extremeMode ? "12px 14px" : undefined,
+                }}
+              >
+                <div className="config-toggle-row">
+                  <div className="config-toggle-text">
+                    <span
+                      className="config-toggle-label"
+                      style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}
+                    >
+                      <Flame
+                        size={16}
+                        style={{
+                          color: settings.extremeMode
+                            ? "var(--danger-color)"
+                            : "var(--text-secondary)",
+                        }}
+                      />
+                      Extreme Mode (Pure Blind Recall + Similarity Check)
+                    </span>
+                    <span className="config-toggle-desc">
+                      Disables all tiles, blanks, word counts, and hints. Type the full definition
+                      from scratch with zero assistance while the similarity algorithm scores how
+                      closely your recall matches the target.
+                    </span>
+                  </div>
+                  <label className="config-switch">
+                    <input
+                      type="checkbox"
+                      checked={settings.extremeMode}
+                      onChange={(e) => updateSetting("extremeMode", e.target.checked)}
+                    />
+                    <span className="config-slider"></span>
+                  </label>
+                </div>
+
+                {settings.extremeMode && (
+                  <div className="config-sub-setting" style={{ marginTop: "12px" }}>
+                    <span className="config-sub-label">Passing Similarity Threshold:</span>
+                    <div className="segmented-pill-group small">
+                      {([70, 80, 90, 95] as const).map((pct) => (
+                        <button
+                          key={pct}
+                          type="button"
+                          className={`segmented-pill ${
+                            settings.extremeSimilarityThreshold === pct ? "active" : ""
+                          }`}
+                          onClick={() => updateSetting("extremeSimilarityThreshold", pct)}
+                        >
+                          {pct === 70
+                            ? "70% (Key Concepts)"
+                            : pct === 80
+                            ? "80% (Balanced)"
+                            : pct === 90
+                            ? "90% (Strict)"
+                            : "95% (Near-Verbatim)"}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+
               <div className="config-section">
                 <div className="config-toggle-row">
                   <div className="config-toggle-text">
@@ -689,6 +825,51 @@ export default function MemorizeConfigModal({
           {/* TAB 5: METHOD SPECIFIC */}
           {activeTab === "method" && (
             <div className="config-panel">
+              <div
+                className="config-section"
+                style={{
+                  border: settings.extremeMode
+                    ? "1.5px solid rgba(225, 29, 72, 0.45)"
+                    : undefined,
+                  backgroundColor: settings.extremeMode
+                    ? "rgba(225, 29, 72, 0.04)"
+                    : undefined,
+                  borderRadius: settings.extremeMode ? "10px" : undefined,
+                  padding: settings.extremeMode ? "12px 14px" : undefined,
+                }}
+              >
+                <div className="config-toggle-row">
+                  <div className="config-toggle-text">
+                    <span
+                      className="config-toggle-label"
+                      style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}
+                    >
+                      <Flame
+                        size={16}
+                        style={{
+                          color: settings.extremeMode
+                            ? "var(--danger-color)"
+                            : "var(--text-secondary)",
+                        }}
+                      />
+                      Extreme Mode (No-Help Definition Recall)
+                    </span>
+                    <span className="config-toggle-desc">
+                      Overrides standard scaffolds so you type the entire definition with no hints or
+                      word-length clues, graded by the similarity algorithm ({settings.extremeSimilarityThreshold}% target).
+                    </span>
+                  </div>
+                  <label className="config-switch">
+                    <input
+                      type="checkbox"
+                      checked={settings.extremeMode}
+                      onChange={(e) => updateSetting("extremeMode", e.target.checked)}
+                    />
+                    <span className="config-slider"></span>
+                  </label>
+                </div>
+              </div>
+
               {selectedMode === "keywords" && (
                 <>
                   <div className="config-section">
@@ -706,7 +887,7 @@ export default function MemorizeConfigModal({
                         className={`segmented-pill ${settings.keywordSubMode === "vanishing" ? "active" : ""}`}
                         onClick={() => updateSetting("keywordSubMode", "vanishing")}
                       >
-                        👻 Disappearing Letters (Progressive word fading)
+                        👻 Vanishing Ladder (Progressive 6-step word fading)
                       </button>
                       <button
                         type="button"
@@ -719,16 +900,20 @@ export default function MemorizeConfigModal({
                   </div>
 
                   <div className="config-section">
-                    <div className="config-section-title">Starting Vanishing Level</div>
+                    <div className="config-section-header">
+                      <div className="config-section-title">Vanishing Ladder (Starting Level)</div>
+                      <span className="config-section-hint">Choose which step of the Vanishing Ladder each card begins on</span>
+                    </div>
                     <div className="segmented-pill-group">
-                      {([1, 2, 3, 4, 5] as const).map((lvl) => (
+                      {VANISHING_LADDER_LEVELS.map((lvl) => (
                         <button
                           key={lvl}
                           type="button"
                           className={`segmented-pill ${settings.startingVanishingLevel === lvl ? "active" : ""}`}
                           onClick={() => updateSetting("startingVanishingLevel", lvl)}
+                          title={VANISHING_LADDER_DESCRIPTIONS[lvl]}
                         >
-                          Lvl {lvl} ({lvl * 20}%)
+                          {VANISHING_LADDER_LABELS[lvl]}
                         </button>
                       ))}
                     </div>
@@ -766,16 +951,20 @@ export default function MemorizeConfigModal({
                   </div>
 
                   <div className="config-section">
-                    <div className="config-section-title">Initial Scaffold Level</div>
+                    <div className="config-section-header">
+                      <div className="config-section-title">Vanishing Ladder (Starting Level)</div>
+                      <span className="config-section-hint">Choose which step of the Vanishing Ladder each passage begins on</span>
+                    </div>
                     <div className="segmented-pill-group">
-                      {([1, 2, 3, 4, 5] as const).map((lvl) => (
+                      {VANISHING_LADDER_LEVELS.map((lvl) => (
                         <button
                           key={lvl}
                           type="button"
                           className={`segmented-pill ${settings.textInitialLevel === lvl ? "active" : ""}`}
                           onClick={() => updateSetting("textInitialLevel", lvl)}
+                          title={VANISHING_LADDER_DESCRIPTIONS[lvl]}
                         >
-                          Level {lvl}
+                          {VANISHING_LADDER_LABELS[lvl]}
                         </button>
                       ))}
                     </div>

@@ -1,6 +1,11 @@
 import { getDB, generateUUID } from "./connection";
 import type { Flashcard, DiagramData, DiagramLabel } from "./types";
 import { cardFromRow, rowFromCard, getFSRS, ratingToScore, type Grade, type Rating } from "../fsrs";
+import {
+  computeNextMemorizeDataAndRating,
+  serializeMemorizeData,
+  type MemorizeAttemptInput,
+} from "../memorizeMastery";
 import { addRevisionHistory } from "./revisionHistory";
 import { triggerBackgroundSyncIfEnabled } from "../syncEngine";
 
@@ -21,6 +26,7 @@ export function parseDiagramData(raw?: string | null): DiagramData {
             l.box_2d.every((n: any) => typeof n === "number" && Number.isFinite(n))
               ? (l.box_2d as [number, number, number, number])
               : null,
+          ...(l.auto_filled ? { auto_filled: true } : {}),
         }));
       return { labels };
     }
@@ -40,6 +46,7 @@ export function serializeDiagramData(data?: DiagramData | null): string | null {
       number: idx + 1,
       text: l.text.trim(),
       box_2d: l.box_2d || null,
+      ...(l.auto_filled ? { auto_filled: true } : {}),
     })),
   };
   return JSON.stringify(normalized);
@@ -192,6 +199,97 @@ export async function reviewFlashcard(id: string, rating: number): Promise<Revie
   return {
     updatedCard: updatedFlashcard,
     requeuedInSameSession
+  };
+}
+
+export interface RecordMemorizeAttemptOptions {
+  /** Whether to apply an FSRS schedule update on this attempt (typically once per card per session on Round 1) */
+  applyFsrs: boolean;
+  /** Whether to record a per-card revision_history row (default: true on Round 1 / first outcome) */
+  logHistory?: boolean;
+}
+
+/**
+ * Immediately persists per-card active word-for-word Memorise mastery (memorize_data)
+ * and optionally updates FSRS schedule + revision_history so mid-session exits never lose progress.
+ */
+export async function recordCardMemorizeAttempt(
+  id: string,
+  attempt: MemorizeAttemptInput,
+  options: RecordMemorizeAttemptOptions
+): Promise<{ updatedCard: Flashcard; fsrsApplied: boolean; fsrsRating: Rating } | null> {
+  const db = await getDB();
+  const cardResults = await db.select<Flashcard[]>("SELECT * FROM flashcards WHERE id = $1", [id]);
+  if (cardResults.length === 0) return null;
+  const row = cardResults[0];
+
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const { nextData, fsrsRating, historyScore } = computeNextMemorizeDataAndRating(
+    row.memorize_data,
+    attempt,
+    nowIso
+  );
+  const memorizeJson = serializeMemorizeData(nextData);
+
+  let updatedFlashcard: Flashcard;
+  let fsrsApplied = false;
+
+  if (options.applyFsrs) {
+    const f = await getFSRS(db);
+    const card = cardFromRow(row);
+    const { card: updatedCard } = f.next(card, now, fsrsRating as Grade);
+    const cols = rowFromCard(updatedCard);
+
+    await db.execute(
+      "UPDATE flashcards SET stability = $1, difficulty = $2, state = $3, reps = $4, lapses = $5, elapsed_days = $6, scheduled_days = $7, last_review = $8, next_review = $9, memorize_data = $10 WHERE id = $11",
+      [
+        cols.stability,
+        cols.difficulty,
+        cols.state,
+        cols.reps,
+        cols.lapses,
+        cols.elapsed_days,
+        cols.scheduled_days,
+        cols.last_review,
+        cols.next_review,
+        memorizeJson,
+        id,
+      ]
+    );
+    fsrsApplied = true;
+    updatedFlashcard = {
+      ...row,
+      stability: cols.stability,
+      difficulty: cols.difficulty,
+      state: cols.state,
+      reps: cols.reps,
+      lapses: cols.lapses,
+      elapsed_days: cols.elapsed_days,
+      scheduled_days: cols.scheduled_days,
+      last_review: cols.last_review,
+      next_review: cols.next_review,
+      memorize_data: memorizeJson,
+    };
+  } else {
+    await db.execute("UPDATE flashcards SET memorize_data = $1 WHERE id = $2", [
+      memorizeJson,
+      id,
+    ]);
+    updatedFlashcard = {
+      ...row,
+      memorize_data: memorizeJson,
+    };
+  }
+
+  if (options.logHistory !== false) {
+    await addRevisionHistory(id, "memorize", historyScore, fsrsRating);
+  }
+
+  return {
+    updatedCard: updatedFlashcard,
+    fsrsApplied,
+    fsrsRating,
   };
 }
 

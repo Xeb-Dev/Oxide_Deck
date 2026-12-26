@@ -5,7 +5,9 @@ import {
   Camera,
   Sparkles,
   RotateCcw,
+  ChevronLeft,
   ChevronRight,
+  SkipForward,
   CheckCircle2,
   AlertCircle,
   Play,
@@ -21,8 +23,10 @@ import {
 import { convertToWebP } from "../../utils/image";
 import DiagramDrawingCanvas, {
   type DiagramDrawingCanvasHandle,
+  type DraggableBoardLabel,
 } from "../../components/DiagramDrawingCanvas";
 import FlashcardImage from "../../components/FlashcardImage";
+import MaskedDiagramViewer from "../../components/MaskedDiagramViewer";
 import type { DiagramSessionOutcome } from "./DiagramWordsMemorizer";
 import { sounds } from "../../utils/soundEffects";
 
@@ -31,6 +35,16 @@ interface DiagramDrawingMemorizerProps {
   cards: Flashcard[];
   onComplete: (outcome: DiagramSessionOutcome) => void;
   onExit: () => void;
+}
+
+interface SavedCardDrawingState {
+  inputMode: "draw" | "camera";
+  canvasSnapshot: ImageData | null;
+  hasCanvasStrokes: boolean;
+  boardLabels: DraggableBoardLabel[];
+  capturedPhotoUrl: string | null;
+  submittedDrawingUrl: string | null;
+  evaluation: DiagramEvaluationResult | null;
 }
 
 export default function DiagramDrawingMemorizer({
@@ -52,8 +66,8 @@ export default function DiagramDrawingMemorizer({
   const videoRef = useRef<HTMLVideoElement>(null);
   const snapCanvasRef = useRef<HTMLCanvasElement>(null);
 
-  // Label re-entry states
-  const [typedLabels, setTypedLabels] = useState<Record<number, string>>({});
+  // Interactive board labels for on-screen canvas (starts empty so total label count is never revealed!)
+  const [boardLabels, setBoardLabels] = useState<DraggableBoardLabel[]>([]);
 
   // AI Checking & Result states
   const [checkingAI, setCheckingAI] = useState(false);
@@ -61,12 +75,13 @@ export default function DiagramDrawingMemorizer({
   const [submittedDrawingUrl, setSubmittedDrawingUrl] = useState<string | null>(null);
   const [evaluation, setEvaluation] = useState<DiagramEvaluationResult | null>(null);
 
-  // Session metrics
+  // Session metrics & per-card saved work so Previous / Skip never loses drawings or results
   const startTimeRef = useRef<number>(Date.now());
   const [streak, setStreak] = useState(0);
   const [maxStreak, setMaxStreak] = useState(0);
   const [cardScores, setCardScores] = useState<Record<string, number>>({});
   const [weakCardSet, setWeakCardSet] = useState<Set<string>>(new Set());
+  const savedCardStatesRef = useRef<Record<string, SavedCardDrawingState>>({});
 
   const expectedLabels: DiagramLabel[] = useMemo(() => {
     if (!activeCard) return [];
@@ -83,15 +98,48 @@ export default function DiagramDrawingMemorizer({
     }
   };
 
+  const persistCurrentCardState = (overrideEval?: DiagramEvaluationResult | null) => {
+    if (!activeCard) return;
+    const prevSaved = savedCardStatesRef.current[activeCard.id];
+    const liveSnap = canvasRef.current?.getSnapshot() ?? null;
+    savedCardStatesRef.current[activeCard.id] = {
+      inputMode,
+      canvasSnapshot: liveSnap || prevSaved?.canvasSnapshot || null,
+      hasCanvasStrokes,
+      boardLabels,
+      capturedPhotoUrl,
+      submittedDrawingUrl,
+      evaluation: overrideEval !== undefined ? overrideEval : evaluation,
+    };
+  };
+
   useEffect(() => {
     stopCamera();
-    setCapturedPhotoUrl(null);
-    setHasCanvasStrokes(false);
-    canvasRef.current?.clear();
-    setTypedLabels({});
-    setEvaluation(null);
-    setSubmittedDrawingUrl(null);
     setAiError(null);
+    const saved = activeCard ? savedCardStatesRef.current[activeCard.id] : undefined;
+    if (saved) {
+      setInputMode(saved.inputMode);
+      setCapturedPhotoUrl(saved.capturedPhotoUrl);
+      setHasCanvasStrokes(saved.hasCanvasStrokes);
+      setBoardLabels(saved.boardLabels);
+      setSubmittedDrawingUrl(saved.submittedDrawingUrl);
+      setEvaluation(saved.evaluation);
+      if (!saved.evaluation && saved.inputMode === "draw") {
+        requestAnimationFrame(() => {
+          canvasRef.current?.restoreSnapshot(saved.canvasSnapshot, saved.hasCanvasStrokes);
+        });
+      }
+    } else {
+      setInputMode("draw");
+      setCapturedPhotoUrl(null);
+      setHasCanvasStrokes(false);
+      setBoardLabels([]);
+      setSubmittedDrawingUrl(null);
+      setEvaluation(null);
+      requestAnimationFrame(() => {
+        canvasRef.current?.clear();
+      });
+    }
     return () => {
       stopCamera();
     };
@@ -168,6 +216,13 @@ export default function DiagramDrawingMemorizer({
       }
     }
 
+    const snapBeforeCheck =
+      inputMode === "draw"
+        ? canvasRef.current?.getSnapshot() ??
+          savedCardStatesRef.current[activeCard.id]?.canvasSnapshot ??
+          null
+        : null;
+
     try {
       setCheckingAI(true);
       setAiError(null);
@@ -175,14 +230,23 @@ export default function DiagramDrawingMemorizer({
 
       const res = await evaluateDrawnDiagramWithAI({
         diagramTitle: activeCard.front,
-        referenceDescription: activeCard.back,
         referenceImageUrl: referenceImgUrl,
         userDrawingDataUrl: userImgUrl,
         expectedLabels,
-        userEnteredLabels: typedLabels,
       });
 
       setEvaluation(res);
+      setCardScores((prev) => ({ ...prev, [activeCard.id]: res.overallScore }));
+      savedCardStatesRef.current[activeCard.id] = {
+        inputMode,
+        canvasSnapshot: snapBeforeCheck,
+        hasCanvasStrokes,
+        boardLabels,
+        capturedPhotoUrl,
+        submittedDrawingUrl: userImgUrl,
+        evaluation: res,
+      };
+
       if (res.isCorrect) {
         sounds.playTileSnap();
         const ns = streak + 1;
@@ -204,13 +268,72 @@ export default function DiagramDrawingMemorizer({
   };
 
   const handleRetryCurrent = () => {
+    const prevSnap = savedCardStatesRef.current[activeCard.id]?.canvasSnapshot ?? null;
+    const hadStrokes = Boolean(prevSnap);
     setEvaluation(null);
     setSubmittedDrawingUrl(null);
+    setHasCanvasStrokes(hadStrokes);
     setAiError(null);
+    if (savedCardStatesRef.current[activeCard.id]) {
+      savedCardStatesRef.current[activeCard.id].evaluation = null;
+      savedCardStatesRef.current[activeCard.id].submittedDrawingUrl = null;
+    }
+    if (inputMode === "draw" && prevSnap) {
+      requestAnimationFrame(() => {
+        canvasRef.current?.restoreSnapshot(prevSnap, true);
+      });
+    }
+  };
+
+  const finishSession = (scoresMap: Record<string, number>, weakSet: Set<string>) => {
+    const scoresArr = cards.map((c) => scoresMap[c.id] ?? 0);
+    const avgAccuracy =
+      scoresArr.length > 0
+        ? Math.round(scoresArr.reduce((a, b) => a + b, 0) / scoresArr.length)
+        : 0;
+    const masteredIds = cards
+      .filter((c) => (scoresMap[c.id] ?? 0) >= 75 && !weakSet.has(c.id))
+      .map((c) => c.id);
+    const weakIds = cards
+      .filter((c) => !masteredIds.includes(c.id))
+      .map((c) => c.id);
+
+    onComplete({
+      accuracyPct: avgAccuracy,
+      maxStreak,
+      timeSpentSeconds: Math.max(1, Math.round((Date.now() - startTimeRef.current) / 1000)),
+      itemsMastered: masteredIds.length,
+      totalItems: cards.length,
+      masteredCardIds: masteredIds,
+      weakCardIds: weakIds,
+    });
+  };
+
+  const handlePreviousDiagram = () => {
+    if (cardIndex <= 0 || checkingAI) return;
+    persistCurrentCardState();
+    setCardIndex((i) => i - 1);
+  };
+
+  const handleSkipDiagram = () => {
+    if (checkingAI) return;
+    persistCurrentCardState();
+    const nextWeak = new Set(weakCardSet);
+    if (!evaluation) {
+      nextWeak.add(activeCard.id);
+      setWeakCardSet(nextWeak);
+    }
+    if (cardIndex + 1 < cards.length) {
+      setCardIndex((i) => i + 1);
+    } else {
+      finishSession(cardScores, nextWeak);
+    }
   };
 
   const handleNextDiagram = () => {
-    const score = evaluation ? evaluation.overallScore : 0;
+    if (checkingAI) return;
+    persistCurrentCardState();
+    const score = evaluation ? evaluation.overallScore : (cardScores[activeCard.id] ?? 0);
     const updatedScores = { ...cardScores, [activeCard.id]: score };
     setCardScores(updatedScores);
 
@@ -223,27 +346,7 @@ export default function DiagramDrawingMemorizer({
       setWeakCardSet(nextWeak);
       setCardIndex((i) => i + 1);
     } else {
-      const scoresArr = Object.values(updatedScores);
-      const avgAccuracy =
-        scoresArr.length > 0
-          ? Math.round(scoresArr.reduce((a, b) => a + b, 0) / scoresArr.length)
-          : 0;
-      const masteredIds = cards
-        .filter((c) => (updatedScores[c.id] ?? 0) >= 75 && !nextWeak.has(c.id))
-        .map((c) => c.id);
-      const weakIds = cards
-        .filter((c) => !masteredIds.includes(c.id))
-        .map((c) => c.id);
-
-      onComplete({
-        accuracyPct: avgAccuracy,
-        maxStreak,
-        timeSpentSeconds: Math.max(1, Math.round((Date.now() - startTimeRef.current) / 1000)),
-        itemsMastered: masteredIds.length,
-        totalItems: cards.length,
-        masteredCardIds: masteredIds,
-        weakCardIds: weakIds,
-      });
+      finishSession(updatedScores, nextWeak);
     }
   };
 
@@ -270,18 +373,68 @@ export default function DiagramDrawingMemorizer({
           <ArrowLeft size={15} /> Exit Session
         </button>
 
-        <span
-          style={{
-            fontSize: "0.82rem",
-            fontWeight: 700,
-            padding: "4px 10px",
-            borderRadius: "999px",
-            backgroundColor: "rgba(139, 92, 246, 0.14)",
-            color: "#8b5cf6",
-          }}
-        >
-          ✏️ Drawing + AI Check · Diagram {cardIndex + 1} / {cards.length}
-        </span>
+        <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+          <button
+            type="button"
+            className="notion-btn secondary"
+            style={{ padding: "5px 10px", fontSize: "0.8rem" }}
+            onClick={handlePreviousDiagram}
+            disabled={cardIndex === 0 || checkingAI}
+            title="Go back to previous diagram"
+          >
+            <ChevronLeft size={15} /> Back
+          </button>
+
+          <span
+            style={{
+              fontSize: "0.82rem",
+              fontWeight: 700,
+              padding: "4px 10px",
+              borderRadius: "999px",
+              backgroundColor: "rgba(139, 92, 246, 0.14)",
+              color: "#8b5cf6",
+            }}
+          >
+            ✏️ Diagram {cardIndex + 1} / {cards.length}
+          </span>
+
+          <button
+            type="button"
+            className="notion-btn secondary"
+            style={{ padding: "5px 10px", fontSize: "0.8rem" }}
+            onClick={evaluation ? handleNextDiagram : handleSkipDiagram}
+            disabled={checkingAI}
+            title={
+              evaluation
+                ? cardIndex + 1 < cards.length
+                  ? "Continue to next diagram"
+                  : "Finish session"
+                : cardIndex + 1 < cards.length
+                  ? "Skip this diagram for now (you can come back with Back)"
+                  : "Skip and finish session"
+            }
+          >
+            {evaluation ? (
+              cardIndex + 1 < cards.length ? (
+                <>
+                  Next <ChevronRight size={15} />
+                </>
+              ) : (
+                <>
+                  Finish <CheckCircle2 size={14} />
+                </>
+              )
+            ) : cardIndex + 1 < cards.length ? (
+              <>
+                Skip <SkipForward size={14} />
+              </>
+            ) : (
+              <>
+                Skip & Finish <SkipForward size={14} />
+              </>
+            )}
+          </button>
+        </div>
       </div>
 
       {/* Prompt Card */}
@@ -300,7 +453,10 @@ export default function DiagramDrawingMemorizer({
           {activeCard.front}
         </h2>
         <p style={{ margin: 0, fontSize: "0.86rem", color: "var(--text-secondary)" }}>
-          Draw this diagram from memory (on-screen or on paper via camera){expectedLabels.length > 0 ? ` and enter its ${expectedLabels.length} label(s)` : ""}, then click <strong>Check Diagram with AI</strong>.
+          {inputMode === "draw"
+            ? "Draw this diagram from memory and drag labels onto your sketch to point to each part, then click "
+            : "Draw and label this diagram on paper from memory, take or upload a clear photo, then click "}
+          <strong>Check Diagram with AI</strong>.
         </p>
       </div>
 
@@ -333,8 +489,10 @@ export default function DiagramDrawingMemorizer({
           {inputMode === "draw" ? (
             <DiagramDrawingCanvas
               ref={canvasRef}
-              height={370}
+              height={390}
               onChangeHasContent={setHasCanvasStrokes}
+              boardLabels={boardLabels}
+              onChangeBoardLabels={setBoardLabels}
             />
           ) : (
             <div
@@ -355,7 +513,7 @@ export default function DiagramDrawingMemorizer({
                   <div style={{ textAlign: "center" }}>
                     <div style={{ fontWeight: 600 }}>Photograph your hand-drawn diagram</div>
                     <div style={{ fontSize: "0.82rem", color: "var(--text-secondary)", marginTop: "4px" }}>
-                      Draw the diagram on paper, then snap a picture with your camera or select an image file.
+                      Draw and label the diagram on paper, then snap a picture with your camera or select an image file.
                     </div>
                   </div>
                   <div style={{ display: "flex", gap: "10px", flexWrap: "wrap" }}>
@@ -411,76 +569,6 @@ export default function DiagramDrawingMemorizer({
             </div>
           )}
 
-          {/* Label Re-entry Panel */}
-          {expectedLabels.length > 0 && (
-            <div
-              style={{
-                border: "1px solid var(--border-color)",
-                borderRadius: "10px",
-                padding: "16px",
-                backgroundColor: "var(--bg-secondary)",
-                display: "flex",
-                flexDirection: "column",
-                gap: "10px",
-              }}
-            >
-              <div>
-                <span style={{ fontWeight: 700, fontSize: "0.92rem" }}>
-                  Re-enter Diagram Label Names ({expectedLabels.length})
-                </span>
-                <div style={{ fontSize: "0.78rem", color: "var(--text-secondary)" }}>
-                  List the names of the parts/labels that belong in your diagram (order is flexible if labeled on your sketch, or match #1..#{expectedLabels.length}):
-                </div>
-              </div>
-
-              <div
-                style={{
-                  display: "grid",
-                  gridTemplateColumns: "repeat(auto-fill, minmax(230px, 1fr))",
-                  gap: "8px",
-                }}
-              >
-                {expectedLabels.map((lbl) => (
-                  <div
-                    key={lbl.id}
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      gap: "8px",
-                      padding: "4px 8px",
-                      borderRadius: "6px",
-                      border: "1px solid var(--border-color)",
-                      backgroundColor: "var(--bg-primary)",
-                    }}
-                  >
-                    <span
-                      style={{
-                        backgroundColor: "var(--accent-color)",
-                        color: "#fff",
-                        fontSize: "0.72rem",
-                        fontWeight: 700,
-                        padding: "2px 6px",
-                        borderRadius: "999px",
-                      }}
-                    >
-                      #{lbl.number}
-                    </span>
-                    <input
-                      type="text"
-                      className="notion-input"
-                      style={{ border: "none", padding: "4px", fontSize: "0.85rem", flex: 1 }}
-                      placeholder={`Label #${lbl.number} name...`}
-                      value={typedLabels[lbl.number] || ""}
-                      onChange={(e) =>
-                        setTypedLabels((prev) => ({ ...prev, [lbl.number]: e.target.value }))
-                      }
-                    />
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-
           {aiError && (
             <div
               style={{
@@ -500,14 +588,51 @@ export default function DiagramDrawingMemorizer({
             </div>
           )}
 
-          <div style={{ display: "flex", justifyContent: "flex-end" }}>
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              flexWrap: "wrap",
+              gap: "10px",
+            }}
+          >
+            <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+              <button
+                type="button"
+                className="notion-btn secondary"
+                onClick={handlePreviousDiagram}
+                disabled={cardIndex === 0 || checkingAI}
+              >
+                <ChevronLeft size={15} /> Previous
+              </button>
+              <button
+                type="button"
+                className="notion-btn secondary"
+                onClick={handleSkipDiagram}
+                disabled={checkingAI}
+              >
+                {cardIndex + 1 < cards.length ? (
+                  <>
+                    Skip Diagram <SkipForward size={14} />
+                  </>
+                ) : (
+                  <>
+                    Skip & Finish <SkipForward size={14} />
+                  </>
+                )}
+              </button>
+            </div>
+
             <button
               type="button"
               className="notion-btn"
               onClick={handleCheckWithAI}
               disabled={
                 checkingAI ||
-                (inputMode === "draw" ? !hasCanvasStrokes : !capturedPhotoUrl)
+                (inputMode === "draw"
+                  ? !hasCanvasStrokes && !boardLabels.some((l) => l.placed)
+                  : !capturedPhotoUrl)
               }
               style={{
                 background: "linear-gradient(135deg, #6366f1, #8b5cf6)",
@@ -572,7 +697,7 @@ export default function DiagramDrawingMemorizer({
                 <div style={{ fontSize: "0.7rem", color: "var(--text-muted)", fontWeight: 700 }}>DRAWING</div>
                 <div style={{ fontSize: "1.2rem", fontWeight: 800 }}>{evaluation.drawingScore}%</div>
               </div>
-              {expectedLabels.length > 0 && (
+              {(evaluation.labelResults.length > 0 || expectedLabels.length > 0) && (
                 <div style={{ textAlign: "center", padding: "6px 12px", borderRadius: "8px", backgroundColor: "var(--bg-primary)" }}>
                   <div style={{ fontSize: "0.7rem", color: "var(--text-muted)", fontWeight: 700 }}>LABELS</div>
                   <div style={{ fontSize: "1.2rem", fontWeight: 800 }}>{evaluation.labelsScore}%</div>
@@ -596,13 +721,23 @@ export default function DiagramDrawingMemorizer({
               }}
             >
               <span style={{ fontSize: "0.76rem", fontWeight: 700, textTransform: "uppercase", color: "#475569" }}>
-                Reference Diagram
+                Reference Diagram {expectedLabels.some((l) => l.auto_filled) ? "(AI Auto-Filled Labels)" : ""}
               </span>
-              <FlashcardImage
-                src={referenceImgUrl}
-                alt="Reference Diagram"
-                style={{ maxWidth: "100%", maxHeight: "260px", objectFit: "contain" }}
-              />
+              {expectedLabels.some((l) => l.auto_filled && l.box_2d) ? (
+                <MaskedDiagramViewer
+                  src={referenceImgUrl}
+                  alt="Reference Diagram"
+                  labels={expectedLabels}
+                  mode="preview"
+                  maxHeight={260}
+                />
+              ) : (
+                <FlashcardImage
+                  src={referenceImgUrl}
+                  alt="Reference Diagram"
+                  style={{ maxWidth: "100%", maxHeight: "260px", objectFit: "contain" }}
+                />
+              )}
             </div>
 
             <div
@@ -709,13 +844,18 @@ export default function DiagramDrawingMemorizer({
                     ) : (
                       <X size={14} color="var(--danger-color)" style={{ flexShrink: 0 }} />
                     )}
-                    <div style={{ display: "flex", flexDirection: "column" }}>
+                    <div style={{ display: "flex", flexDirection: "column", gap: "2px" }}>
                       <span>
                         <strong>#{lr.number} {lr.expected}</strong>
                       </span>
                       {!lr.isMatch && (
                         <span style={{ fontSize: "0.75rem", color: "var(--text-secondary)" }}>
                           You entered: {lr.userTyped || "(blank)"}
+                        </span>
+                      )}
+                      {lr.comment && (
+                        <span style={{ fontSize: "0.74rem", color: "var(--text-secondary)", fontStyle: "italic" }}>
+                          {lr.comment}
                         </span>
                       )}
                     </div>
@@ -727,9 +867,19 @@ export default function DiagramDrawingMemorizer({
 
           {/* Footer Buttons */}
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "10px" }}>
-            <button type="button" className="notion-btn secondary" onClick={handleRetryCurrent}>
-              <RotateCcw size={15} /> Redraw / Try Again
-            </button>
+            <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+              <button
+                type="button"
+                className="notion-btn secondary"
+                onClick={handlePreviousDiagram}
+                disabled={cardIndex === 0}
+              >
+                <ChevronLeft size={15} /> Previous
+              </button>
+              <button type="button" className="notion-btn secondary" onClick={handleRetryCurrent}>
+                <RotateCcw size={15} /> Redraw / Try Again
+              </button>
+            </div>
             <button type="button" className="notion-btn" onClick={handleNextDiagram}>
               {cardIndex + 1 < cards.length ? (
                 <>

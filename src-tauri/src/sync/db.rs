@@ -31,7 +31,7 @@ pub async fn export_local_package(
         r#"
         SELECT id, deck_id, front, back, tags, ease, interval_days, repetitions, next_review, created_at,
                stability, difficulty, state, reps, lapses, elapsed_days, scheduled_days, last_review,
-               image_url, front_image_url, back_image_url, diagram_data, updated_at
+               image_url, front_image_url, back_image_url, diagram_data, memorize_data, updated_at
         FROM flashcards ORDER BY created_at ASC
         "#,
     )
@@ -318,8 +318,8 @@ pub async fn apply_sync_package_to_db(
             INSERT INTO flashcards (
                 id, deck_id, front, back, tags, ease, interval_days, repetitions, next_review, created_at,
                 stability, difficulty, state, reps, lapses, elapsed_days, scheduled_days, last_review,
-                image_url, front_image_url, back_image_url, diagram_data, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                image_url, front_image_url, back_image_url, diagram_data, memorize_data, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 deck_id = excluded.deck_id,
                 front = excluded.front,
@@ -341,11 +341,13 @@ pub async fn apply_sync_package_to_db(
                 front_image_url = excluded.front_image_url,
                 back_image_url = excluded.back_image_url,
                 diagram_data = excluded.diagram_data,
+                memorize_data = COALESCE(excluded.memorize_data, flashcards.memorize_data),
                 updated_at = excluded.updated_at
             WHERE excluded.updated_at >= flashcards.updated_at
                OR flashcards.updated_at IS NULL
                OR (excluded.last_review IS NOT NULL AND flashcards.last_review IS NULL)
                OR (excluded.last_review >= flashcards.last_review)
+               OR (excluded.memorize_data IS NOT NULL AND flashcards.memorize_data IS NULL)
             "#,
         )
         .bind(&c.id)
@@ -370,6 +372,7 @@ pub async fn apply_sync_package_to_db(
         .bind(&c.front_image_url)
         .bind(&c.back_image_url)
         .bind(&c.diagram_data)
+        .bind(&c.memorize_data)
         .bind(&c.updated_at)
         .execute(&mut *tx)
         .await?;

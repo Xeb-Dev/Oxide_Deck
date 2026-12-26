@@ -6,7 +6,8 @@ import { sounds } from "../utils/soundEffects";
  */
 
 export type FocusScopeType = 'all' | 'unlearned_and_struggling' | 'struggling_only' | 'new_only';
-export type CardOrderType = 'original' | 'shuffled' | 'hardest_first';
+export type CardOrderType = 'smart_priority' | 'original' | 'shuffled' | 'hardest_first';
+export type RequeueStrategyType = 'round_waves' | 'wide_spaced';
 export type CardLimitType = 'all' | 5 | 10 | 15 | 20 | number;
 export type PromptSideType = 'front_to_back' | 'back_to_front' | 'random';
 export type TimerModeType = 'none' | 'stopwatch' | 'countdown';
@@ -20,6 +21,8 @@ export interface MemorizeSessionSettings {
   // Focus & Adaptive Mastery
   focusScope: FocusScopeType;
   adaptiveMastery: boolean;
+  requeueStrategy: RequeueStrategyType;
+  adaptiveScaffolding: boolean;
   updateSpacedRepetition: boolean;
   masteryTarget: 1 | 2;
 
@@ -46,30 +49,34 @@ export interface MemorizeSessionSettings {
 
   // Method specific: Keywords
   keywordSubMode: KeywordSubModeType;
-  startingVanishingLevel: 1 | 2 | 3 | 4 | 5;
+  startingVanishingLevel: 1 | 2 | 3 | 4 | 5 | 6;
 
   // Method specific: Texts
   chunkSize: TextChunkSizeType;
-  textInitialLevel: 1 | 2 | 3 | 4 | 5;
+  textInitialLevel: 1 | 2 | 3 | 4 | 5 | 6;
 
   // Method specific: Translations
   translationSubMode: TranslationSubModeType;
   translationDirection: TranslationDirectionType;
 
-  // Assistance
+  // Assistance & Extreme Mode
   allowHints: boolean;
   maxAttempts: 'unlimited' | 3 | 1;
+  extremeMode: boolean;
+  extremeSimilarityThreshold: 70 | 80 | 90 | 95;
 }
 
 export const DEFAULT_MEMORIZE_SETTINGS: MemorizeSessionSettings = {
   // Focus & Adaptive Mastery
-  focusScope: 'all',
+  focusScope: 'unlearned_and_struggling',
   adaptiveMastery: true,
+  requeueStrategy: 'round_waves',
+  adaptiveScaffolding: true,
   updateSpacedRepetition: true,
   masteryTarget: 1,
 
   // Queue & Scope
-  cardOrder: 'shuffled',
+  cardOrder: 'smart_priority',
   cardLimit: 'all',
   customCardLimit: 10,
   promptSide: 'front_to_back',
@@ -101,9 +108,11 @@ export const DEFAULT_MEMORIZE_SETTINGS: MemorizeSessionSettings = {
   translationSubMode: 'match-grid',
   translationDirection: 'source_to_target',
 
-  // Assistance
+  // Assistance & Extreme Mode
   allowHints: true,
   maxAttempts: 'unlimited',
+  extremeMode: false,
+  extremeSimilarityThreshold: 80,
 };
 
 const STORAGE_KEY = 'oxide_deck_memorize_settings';
@@ -138,10 +147,12 @@ export function sanitizeMemorizeSettings(raw: unknown): MemorizeSessionSettings 
   return {
     focusScope: pickEnum(p.focusScope, ['all', 'unlearned_and_struggling', 'struggling_only', 'new_only'] as const, d.focusScope),
     adaptiveMastery: pickBool(p.adaptiveMastery, d.adaptiveMastery),
+    requeueStrategy: pickEnum(p.requeueStrategy, ['round_waves', 'wide_spaced'] as const, d.requeueStrategy),
+    adaptiveScaffolding: pickBool(p.adaptiveScaffolding, d.adaptiveScaffolding),
     updateSpacedRepetition: pickBool(p.updateSpacedRepetition, d.updateSpacedRepetition),
     masteryTarget: pickEnum(p.masteryTarget, [1, 2] as const, d.masteryTarget),
 
-    cardOrder: pickEnum(p.cardOrder, ['original', 'shuffled', 'hardest_first'] as const, d.cardOrder),
+    cardOrder: pickEnum(p.cardOrder, ['smart_priority', 'original', 'shuffled', 'hardest_first'] as const, d.cardOrder),
     cardLimit,
     customCardLimit: pickBoundedNumber(p.customCardLimit, 1, 500, d.customCardLimit ?? 10),
     promptSide: pickEnum(p.promptSide, ['front_to_back', 'back_to_front', 'random'] as const, d.promptSide),
@@ -159,16 +170,18 @@ export function sanitizeMemorizeSettings(raw: unknown): MemorizeSessionSettings 
     speechRate: pickEnum(p.speechRate, [0.75, 1.0, 1.25] as const, d.speechRate),
 
     keywordSubMode: pickEnum(p.keywordSubMode, ['scramble', 'vanishing', 'diff-racer'] as const, d.keywordSubMode),
-    startingVanishingLevel: pickEnum(p.startingVanishingLevel, [1, 2, 3, 4, 5] as const, d.startingVanishingLevel),
+    startingVanishingLevel: pickEnum(p.startingVanishingLevel, [1, 2, 3, 4, 5, 6] as const, d.startingVanishingLevel),
 
     chunkSize: pickEnum(p.chunkSize, ['sentence', 'paragraph', 'full'] as const, d.chunkSize),
-    textInitialLevel: pickEnum(p.textInitialLevel, [1, 2, 3, 4, 5] as const, d.textInitialLevel),
+    textInitialLevel: pickEnum(p.textInitialLevel, [1, 2, 3, 4, 5, 6] as const, d.textInitialLevel),
 
     translationSubMode: pickEnum(p.translationSubMode, ['match-grid', 'spelling-builder', 'bidirectional'] as const, d.translationSubMode),
     translationDirection: pickEnum(p.translationDirection, ['source_to_target', 'target_to_source', 'mixed'] as const, d.translationDirection),
 
     allowHints: pickBool(p.allowHints, d.allowHints),
     maxAttempts: pickEnum(p.maxAttempts, ['unlimited', 3, 1] as const, d.maxAttempts),
+    extremeMode: pickBool(p.extremeMode, d.extremeMode),
+    extremeSimilarityThreshold: pickEnum(p.extremeSimilarityThreshold, [70, 80, 90, 95] as const, d.extremeSimilarityThreshold),
   };
 }
 

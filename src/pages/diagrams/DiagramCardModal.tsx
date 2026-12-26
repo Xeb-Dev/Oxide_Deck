@@ -425,8 +425,26 @@ export default function DiagramCardModal({
     if (!diagramImageUrl || detectingAI) return;
     try {
       setDetectingAI(true);
-      onShowBanner?.("Vision AI is detecting diagram labels and mask positions...", "info");
-      const detected = await detectDiagramLabelsWithAI(diagramImageUrl);
+      const existingBoxes = labels
+        .filter((l): l is DiagramLabel & { box_2d: [number, number, number, number] } =>
+          Array.isArray(l.box_2d) && l.box_2d.length === 4
+        )
+        .map((l) => ({
+          id: l.id,
+          number: l.number,
+          text: l.text,
+          box_2d: l.box_2d,
+        }));
+
+      onShowBanner?.(
+        "Vision AI is detecting diagram labels and auto-filling any empty/blank label boxes...",
+        "info"
+      );
+      const detected = await detectDiagramLabelsWithAI(diagramImageUrl, undefined, undefined, {
+        title: title.trim() || undefined,
+        notes: notes.trim() || undefined,
+        existingBoxes: existingBoxes.some((b) => !b.text.trim()) ? existingBoxes : undefined,
+      });
       if (detected.labels.length > 0) {
         setLabels(detected.labels);
         setActiveLabelNumber(detected.labels[0]?.number || null);
@@ -437,16 +455,19 @@ export default function DiagramCardModal({
       if (!notes.trim() && detected.description) {
         setNotes(detected.description);
       }
+      const autoFilledCount = detected.labels.filter((l) => l.auto_filled).length;
       onShowBanner?.(
         detected.labels.length > 0
-          ? `Detected ${detected.labels.length} label(s) on the diagram!`
-          : "No text labels found on image — drag across the diagram to add mask boxes manually.",
+          ? autoFilledCount > 0
+            ? `Detected ${detected.labels.length} label(s) (AI auto-filled ${autoFilledCount} missing/blank label${autoFilledCount === 1 ? "" : "s"})!`
+            : `Detected ${detected.labels.length} label(s) on the diagram!`
+          : "No labels could be identified — drag across the diagram to add mask boxes manually.",
         detected.labels.length > 0 ? "success" : "warning"
       );
     } catch (err: any) {
       console.error(err);
       onShowBanner?.(
-        err?.message || "Failed to auto-detect labels. Check your Vision AI model settings.",
+        err?.message || "Failed to auto-detect/fill labels. Check your Vision AI model settings.",
         "error"
       );
     } finally {
@@ -1104,7 +1125,7 @@ export default function DiagramCardModal({
                       Diagram Label Masks ({labels.length})
                     </span>
                     <span style={{ fontSize: "0.78rem", color: "var(--text-secondary)" }}>
-                      Click & drag over any word on the diagram to cover it with a numbered box, or let AI detect them automatically.
+                      Drag over any part/word on the diagram to add a box, or let AI detect & auto-fill missing/blank labels.
                     </span>
                   </div>
 
@@ -1122,7 +1143,7 @@ export default function DiagramCardModal({
                       }}
                     >
                       <Sparkles size={14} />{" "}
-                      {detectingAI ? "Detecting Labels..." : "AI Auto-Detect Labels"}
+                      {detectingAI ? "Detecting & Filling..." : "AI Auto-Detect & Fill Labels"}
                     </button>
                     <button
                       type="button"
@@ -1236,6 +1257,23 @@ export default function DiagramCardModal({
                               );
                             }}
                           />
+                          {lbl.auto_filled && (
+                            <span
+                              title="AI inferred and auto-filled this missing label on a blank diagram"
+                              style={{
+                                fontSize: "0.65rem",
+                                fontWeight: 700,
+                                padding: "2px 5px",
+                                borderRadius: "4px",
+                                backgroundColor: "rgba(139, 92, 246, 0.14)",
+                                color: "#8b5cf6",
+                                whiteSpace: "nowrap",
+                                flexShrink: 0,
+                              }}
+                            >
+                              ✨ AI
+                            </span>
+                          )}
                           <button
                             type="button"
                             className="theme-toggle-btn"

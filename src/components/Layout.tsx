@@ -556,7 +556,9 @@ export default function Layout({ currentNav, setCurrentNav, children, refreshTri
         </header>
 
         <div className="workspace-content">
-          {children}
+          <div className="workspace-content-inner">
+            {children}
+          </div>
         </div>
       </main>
 

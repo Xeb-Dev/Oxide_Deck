@@ -206,6 +206,13 @@ pub fn run() {
                                         .execute(&pool)
                                         .await;
                                     }
+                                    if !card_cols.iter().any(|c| c.1 == "memorize_data") {
+                                        let _ = sqlx::query(
+                                            "ALTER TABLE flashcards ADD COLUMN memorize_data TEXT",
+                                        )
+                                        .execute(&pool)
+                                        .await;
+                                    }
                                     pool.close().await;
                                 }
                             }

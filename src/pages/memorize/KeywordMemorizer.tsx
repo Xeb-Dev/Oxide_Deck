@@ -3,13 +3,34 @@ import {
   tokenizeText,
   analyzeVerbatimDiff,
   VerbatimDiffAnalysis,
+  evaluateExtremeRecallSimilarity,
+  ExtremeSimilarityAnalysis,
   isTokenHiddenAtLevel,
   formatPlaceholder,
   checkTokenMatch,
   normalizeTextForMatch,
   VanishingLevel,
+  VANISHING_LADDER_LEVELS,
+  VANISHING_LADDER_LABELS,
+  VANISHING_LADDER_DESCRIPTIONS,
   WordMatchOptions,
 } from "../../utils/memorizeDiff";
+import {
+  createMemorizeQueue,
+  getCurrentQueueCardId,
+  completeCardCleanly,
+  markCardKnownShortcut,
+  recordCardNeedsRetry,
+  skipCardForNow,
+  type MemorizeQueueState,
+} from "../../utils/memorizeQueue";
+import {
+  recommendStartingScaffoldLevel,
+  getMasteryBadgeMeta,
+  computeNextMemorizeDataAndRating,
+  serializeMemorizeData,
+  type MemorizeAttemptInput,
+} from "../../services/memorizeMastery";
 import { sounds } from "../../utils/soundEffects";
 import { MemorizeSessionSettings } from "../../services/memorizeSettings";
 import MathText from "../../components/MathText";
@@ -28,6 +49,9 @@ import {
   HelpCircle,
   RotateCcw,
   Clock,
+  Eye,
+  Check,
+  Flame,
 } from "lucide-react";
 
 export interface KeywordCard {
@@ -38,6 +62,14 @@ export interface KeywordCard {
   front_image_url?: string | null;
   back_image_url?: string | null;
   image_url?: string | null;
+  state?: number | null;
+  stability?: number | null;
+  difficulty?: number | null;
+  reps?: number | null;
+  lapses?: number | null;
+  last_review?: string | null;
+  next_review?: string | null;
+  memorize_data?: string | null;
 }
 
 export interface KeywordMemorizeResult {
@@ -53,6 +85,7 @@ export interface KeywordMemorizeResult {
 interface KeywordMemorizerProps {
   cards: KeywordCard[];
   settings?: MemorizeSessionSettings;
+  onCardOutcome?: (cardId: string, attempt: MemorizeAttemptInput) => void;
   onComplete: (result: KeywordMemorizeResult) => void;
   onExit: () => void;
 }
@@ -60,43 +93,58 @@ interface KeywordMemorizerProps {
 export default function KeywordMemorizer({
   cards,
   settings,
+  onCardOutcome,
   onComplete,
   onExit,
 }: KeywordMemorizerProps) {
-  const [cardQueue, setCardQueue] = useState<KeywordCard[]>(cards);
-  const [cardIndex, setCardIndex] = useState(0);
-  const activeCard = cardQueue[cardIndex] || cardQueue[0] || cards[0];
-  const [hasMistakeOnCurrentCard, setHasMistakeOnCurrentCard] = useState(false);
-  const [attemptsOnCurrentCard, setAttemptsOnCurrentCard] = useState(0);
-  const [cleanRecallCount, setCleanRecallCount] = useState<Record<string, number>>({});
+  const sessionSignature = useMemo(() => cards.map((c) => c.id).join("|"), [cards]);
+
+  const [cardSnapshots, setCardSnapshots] = useState<Record<string, KeywordCard>>(() =>
+    Object.fromEntries(cards.map((c) => [c.id, c]))
+  );
+  const [queueState, setQueueState] = useState<MemorizeQueueState>(() =>
+    createMemorizeQueue(cards.map((c) => c.id))
+  );
+
+  // Per-attempt counters: ONLY hints (or numeric maxAttempts exhaustion) trigger retries — typos never do!
+  const [hintsUsedOnCard, setHintsUsedOnCard] = useState(0);
+  const [wrongAttemptsOnCard, setWrongAttemptsOnCard] = useState(0);
 
   useEffect(() => {
-    setCardQueue(cards);
-    setCardIndex(0);
-    setHasMistakeOnCurrentCard(false);
-    setAttemptsOnCurrentCard(0);
-    setCleanRecallCount({});
-  }, [cards]);
+    setCardSnapshots(Object.fromEntries(cards.map((c) => [c.id, c])));
+    setQueueState(createMemorizeQueue(cards.map((c) => c.id)));
+    setHintsUsedOnCard(0);
+    setWrongAttemptsOnCard(0);
+    hasCompletedRef.current = false;
+  }, [sessionSignature]);
 
-  // Mode: 'scramble' (Tile Jumble), 'vanishing' (Disappearing Letters), or 'diff-racer' (Verbatim Typing)
-  const [subMode, setSubMode] = useState<"scramble" | "vanishing" | "diff-racer">(
-    settings?.keywordSubMode || "scramble"
+  const activeCardId = getCurrentQueueCardId(queueState);
+  const activeCard = (activeCardId ? cardSnapshots[activeCardId] : undefined) || cards[0];
+
+  // Mode: 'scramble' (Tile Jumble), 'vanishing' (Vanishing Ladder), 'diff-racer' (Verbatim Typing), or 'extreme' (No-Help Blind Recall + Similarity Check)
+  const [subMode, setSubMode] = useState<"scramble" | "vanishing" | "diff-racer" | "extreme">(
+    settings?.extremeMode ? "extreme" : settings?.keywordSubMode || "scramble"
   );
+
+  useEffect(() => {
+    if (settings?.extremeMode) {
+      setSubMode("extreme");
+    }
+  }, [settings?.extremeMode]);
 
   // Tile Scramble states
   const targetWords = useMemo(() => {
     if (!activeCard) return [];
     return tokenizeText(activeCard.back).filter((t) => t.isWord);
-  }, [activeCard]);
+  }, [activeCard?.id, activeCard?.back]);
 
   const [availableTiles, setAvailableTiles] = useState<{ id: string; word: string; originalIdx: number }[]>([]);
   const [assembledTiles, setAssembledTiles] = useState<{ id: string; word: string; originalIdx: number }[]>([]);
   const [tileErrorId, setTileErrorId] = useState<string | null>(null);
 
-  // Vanishing Letters Mode states
-  const startingVanishingLvl = ((settings?.startingVanishingLevel as VanishingLevel) || 1) as VanishingLevel;
-  const [vanishingLevel, setVanishingLevel] = useState<VanishingLevel>(startingVanishingLvl);
-  const [ghostRun, setGhostRun] = useState<number>(1);
+  // Vanishing Ladder Mode states
+  const baseVanishingLvl = ((settings?.startingVanishingLevel as VanishingLevel) || 1) as VanishingLevel;
+  const [vanishingLevel, setVanishingLevel] = useState<VanishingLevel>(baseVanishingLvl);
   const [vanishingRevealedIds, setVanishingRevealedIds] = useState<Set<string>>(new Set());
   const [vanishingWordIdx, setVanishingWordIdx] = useState(0);
   const [vanishingTypedInput, setVanishingTypedInput] = useState("");
@@ -107,23 +155,24 @@ export default function KeywordMemorizer({
   const vanishingTokens = useMemo(() => {
     if (!activeCard) return [];
     return tokenizeText(activeCard.back);
-  }, [activeCard]);
+  }, [activeCard?.id, activeCard?.back]);
 
   const vanishingWordTokens = useMemo(() => {
     return vanishingTokens.filter((t) => t.isWord);
   }, [vanishingTokens]);
 
-  // Verbatim Diff-Racer states
+  // Verbatim Diff-Racer & Extreme Mode states
   const [userTyped, setUserTyped] = useState("");
   const [diffAnalysis, setDiffAnalysis] = useState<VerbatimDiffAnalysis | null>(null);
+  const [extremeAnalysis, setExtremeAnalysis] = useState<ExtremeSimilarityAnalysis | null>(null);
+  const [extremeRevealedAfterSubmit, setExtremeRevealedAfterSubmit] = useState(false);
   const [forgivingAccents, setForgivingAccents] = useState(settings?.forgivingAccents ?? true);
   const [diffPeekActive, setDiffPeekActive] = useState(false);
+  const [diffGoldRevealed, setDiffGoldRevealed] = useState(false);
 
   // Global Session Stats
   const [streak, setStreak] = useState(0);
   const [maxStreak, setMaxStreak] = useState(0);
-  const [masteredCardIds, setMasteredCardIds] = useState<string[]>([]);
-  const [weakCardIds, setWeakCardIds] = useState<string[]>([]);
   const [soundMuted, setSoundMuted] = useState(
     settings?.soundEffects === false ? true : sounds.isMuted()
   );
@@ -146,21 +195,23 @@ export default function KeywordMemorizer({
   useEffect(() => {
     statsRef.current = {
       maxStreak,
-      masteredCardIds,
-      weakCardIds,
+      masteredCardIds: queueState.masteredIds,
+      weakCardIds: queueState.weakIds,
     };
-  }, [maxStreak, masteredCardIds, weakCardIds]);
+  }, [maxStreak, queueState.masteredIds, queueState.weakIds]);
 
   const matchOptions: WordMatchOptions = useMemo(
     () => ({
       caseSensitive: settings?.caseSensitive ?? false,
       ignorePunctuation: settings?.ignorePunctuation ?? true,
-      forgivingAccents: subMode === "diff-racer" ? forgivingAccents : settings?.forgivingAccents ?? true,
+      forgivingAccents:
+        subMode === "diff-racer" || subMode === "extreme"
+          ? forgivingAccents
+          : settings?.forgivingAccents ?? true,
     }),
     [settings?.caseSensitive, settings?.ignorePunctuation, settings?.forgivingAccents, subMode, forgivingAccents]
   );
 
-  // Sync mute state with settings
   useEffect(() => {
     if (settings?.soundEffects !== undefined) {
       const muted = !settings.soundEffects;
@@ -169,7 +220,6 @@ export default function KeywordMemorizer({
     }
   }, [settings?.soundEffects]);
 
-  // Cancel speechSynthesis on unmount
   useEffect(() => {
     return () => {
       if ("speechSynthesis" in window) {
@@ -188,9 +238,9 @@ export default function KeywordMemorizer({
         window.speechSynthesis.speak(utterance);
       }
     }
-  }, [activeCard?.id, cardIndex, settings?.autoPronounce, settings?.speechRate]);
+  }, [activeCard?.id, queueState.roundNumber, queueState.cursor, settings?.autoPronounce, settings?.speechRate]);
 
-  // Initialize or re-scramble tiles when active card or mode changes
+  // Initialize card workspace whenever active queue slot or subMode changes
   useEffect(() => {
     if (!activeCard) return;
 
@@ -209,27 +259,63 @@ export default function KeywordMemorizer({
       setAssembledTiles([]);
       setTileErrorId(null);
     } else if (subMode === "vanishing") {
-      setVanishingLevel(startingVanishingLvl);
-      setGhostRun(1);
+      const adaptiveOn = settings?.adaptiveScaffolding ?? true;
+      let startLvl = recommendStartingScaffoldLevel(
+        activeCard,
+        baseVanishingLvl,
+        adaptiveOn
+      ) as VanishingLevel;
+      // On Round 2+ retries for a hinted card, give supportive mid-ladder scaffolding (at most Level 3)
+      if (queueState.roundNumber > 1 && queueState.weakIds.includes(activeCard.id)) {
+        startLvl = Math.min(startLvl, Math.max(baseVanishingLvl, 2)) as VanishingLevel;
+      }
+      setVanishingLevel(startLvl);
       setVanishingRevealedIds(new Set());
       setVanishingWordIdx(0);
       setVanishingTypedInput("");
       setVanishingErrorNotice(null);
-      setTimeout(() => vanishingInputRef.current?.focus(), 100);
+      setTimeout(() => vanishingInputRef.current?.focus(), 80);
     } else {
       setUserTyped("");
       setDiffAnalysis(null);
+      setExtremeAnalysis(null);
+      setExtremeRevealedAfterSubmit(false);
       setDiffPeekActive(false);
-      setTimeout(() => inputRef.current?.focus(), 100);
+      setDiffGoldRevealed(false);
+      setTimeout(() => inputRef.current?.focus(), 80);
     }
-  }, [cardIndex, subMode, activeCard, targetWords, startingVanishingLvl]);
+  }, [
+    queueState.roundNumber,
+    queueState.cursor,
+    activeCard?.id,
+    subMode,
+    targetWords,
+    baseVanishingLvl,
+    settings?.adaptiveScaffolding,
+  ]);
 
   const toggleSound = () => {
     const next = sounds.toggleMute();
     setSoundMuted(next);
   };
 
-  const finishSession = (overrideMasteredIds?: string[], overrideWeakIds?: string[]) => {
+  const applyLocalAttemptSnapshot = (cardId: string, attempt: MemorizeAttemptInput) => {
+    onCardOutcome?.(cardId, attempt);
+    setCardSnapshots((prev) => {
+      const existing = prev[cardId];
+      if (!existing) return prev;
+      const { nextData } = computeNextMemorizeDataAndRating(existing.memorize_data, attempt);
+      return {
+        ...prev,
+        [cardId]: {
+          ...existing,
+          memorize_data: serializeMemorizeData(nextData),
+        },
+      };
+    });
+  };
+
+  const finishSession = (finalQueue?: MemorizeQueueState) => {
     if (hasCompletedRef.current) return;
     hasCompletedRef.current = true;
     if ("speechSynthesis" in window) {
@@ -237,12 +323,12 @@ export default function KeywordMemorizer({
     }
     sounds.playLevelComplete();
 
-    const finalMastered = overrideMasteredIds ?? statsRef.current.masteredCardIds;
-    const finalWeak = overrideWeakIds ?? statsRef.current.weakCardIds;
+    const q = finalQueue ?? queueState;
+    const finalMastered = q.masteredIds;
+    const finalWeak = q.weakIds;
     const elapsed = Math.max(1, Math.round((Date.now() - startTimeRef.current) / 1000));
     const weakSet = new Set(finalWeak);
     const cleanMasteredCount = finalMastered.filter((id) => !weakSet.has(id)).length;
-    // Partial credit (0.75) for cards mastered after struggle
     const struggledMasteredCount = finalMastered.filter((id) => weakSet.has(id)).length;
     const weightedScore = cleanMasteredCount + struggledMasteredCount * 0.75;
     const finalAcc =
@@ -276,7 +362,6 @@ export default function KeywordMemorizer({
     return () => clearInterval(timer);
   }, [settings?.timerMode, settings?.countdownSeconds]);
 
-  // Separate completion check when countdown reaches 0
   useEffect(() => {
     if (settings?.timerMode === "countdown" && countdownLeft === 0 && !hasCompletedRef.current) {
       finishSession();
@@ -292,80 +377,114 @@ export default function KeywordMemorizer({
     return () => clearInterval(timer);
   }, [settings?.timerMode]);
 
-  const recordCardMistake = () => {
-    setHasMistakeOnCurrentCard(true);
-    let nextWeak = weakCardIds;
-    if (activeCard && !weakCardIds.includes(activeCard.id)) {
-      nextWeak = [...weakCardIds, activeCard.id];
-      setWeakCardIds(nextWeak);
-      statsRef.current.weakCardIds = nextWeak;
+  const commitQueueTransition = (nextQueue: MemorizeQueueState, delayMs = 420) => {
+    if (nextQueue.finished) {
+      if (delayMs > 0) {
+        setTimeout(() => {
+          setQueueState(nextQueue);
+          finishSession(nextQueue);
+        }, delayMs);
+      } else {
+        setQueueState(nextQueue);
+        finishSession(nextQueue);
+      }
+      return;
     }
 
-    const nextAttempts = attemptsOnCurrentCard + 1;
-    setAttemptsOnCurrentCard(nextAttempts);
+    if (delayMs > 0) {
+      setTimeout(() => {
+        setQueueState(nextQueue);
+        setHintsUsedOnCard(0);
+        setWrongAttemptsOnCard(0);
+      }, delayMs);
+    } else {
+      setQueueState(nextQueue);
+      setHintsUsedOnCard(0);
+      setWrongAttemptsOnCard(0);
+    }
+  };
 
-    // Check maxAttempts enforcement (if set to 1 or 3)
+  /**
+   * Typos / wrong tile taps NEVER mark a card weak or force re-queuing!
+   * Only if the user explicitly configured a strict numeric maxAttempts (1 or 3)
+   * and exhausted all allowed tries does the card fail & queue for retry.
+   */
+  const recordNonPenalizingTypo = () => {
+    const nextTries = wrongAttemptsOnCard + 1;
+    setWrongAttemptsOnCard(nextTries);
+
     const maxAllowed = settings?.maxAttempts;
-    if (typeof maxAllowed === "number" && nextAttempts >= maxAllowed) {
-      // Exhausted allowed attempts on this card: move to next (and re-queue later if adaptive)
-      let nextQueue = [...cardQueue];
-      if (settings?.adaptiveMastery && activeCard) {
-        setCleanRecallCount((prev) => ({ ...prev, [activeCard.id]: 0 }));
-        const remainingSlots = nextQueue.length - (cardIndex + 1);
-        const offset = Math.min(remainingSlots, 2);
-        nextQueue.splice(cardIndex + 1 + offset, 0, activeCard);
-        setCardQueue(nextQueue);
-      }
-      setTimeout(() => {
-        if (cardIndex < nextQueue.length - 1) {
-          setCardIndex((c) => c + 1);
-          setHasMistakeOnCurrentCard(false);
-          setAttemptsOnCurrentCard(0);
-        } else {
-          finishSession(statsRef.current.masteredCardIds, nextWeak);
-        }
-      }, 450);
+    if (typeof maxAllowed === "number" && nextTries >= maxAllowed && activeCard) {
+      applyLocalAttemptSnapshot(activeCard.id, {
+        hintsUsed: hintsUsedOnCard,
+        failedMaxAttempts: true,
+      });
+      const nextQ = recordCardNeedsRetry(queueState, activeCard.id, {
+        adaptiveMastery: settings?.adaptiveMastery ?? true,
+        requeueStrategy: settings?.requeueStrategy ?? "round_waves",
+      });
+      commitQueueTransition(nextQ, 450);
     }
   };
 
-  const handleCardSuccess = (hadMistakeOverride?: boolean) => {
+  /**
+   * Called when the learner finishes assembling/typing the active card.
+   * Strict No-Hint Rule: 0 hints used => Remembered cleanly (regardless of typos!).
+   */
+  const handleCardCompleted = (overrideHintsUsed?: number) => {
     if (!activeCard) return;
-    const hadMistake = hadMistakeOverride ?? hasMistakeOnCurrentCard;
-    const isClean = !hadMistake;
-    const nextClean = isClean ? (cleanRecallCount[activeCard.id] || 0) + 1 : 0;
-    const targetClean = settings?.masteryTarget || 1;
+    const effectiveHints = overrideHintsUsed ?? hintsUsedOnCard;
 
-    let nextQueue = [...cardQueue];
-    let nextMastered = [...statsRef.current.masteredCardIds];
+    applyLocalAttemptSnapshot(activeCard.id, {
+      hintsUsed: effectiveHints,
+      scaffoldLevelCompleted: subMode === "vanishing" ? vanishingLevel : 6,
+    });
 
-    if (settings?.adaptiveMastery && (!isClean || nextClean < targetClean)) {
-      setCleanRecallCount((prev) => ({ ...prev, [activeCard.id]: nextClean }));
-      const remainingSlots = nextQueue.length - (cardIndex + 1);
-      const offset = Math.min(remainingSlots, Math.floor(Math.random() * 2) + 2);
-      const insertAt = cardIndex + 1 + offset;
-      nextQueue.splice(insertAt, 0, activeCard);
-      setCardQueue(nextQueue);
+    if (effectiveHints === 0) {
+      const nextQ = completeCardCleanly(queueState, activeCard.id, {
+        adaptiveMastery: settings?.adaptiveMastery ?? true,
+        masteryTarget: settings?.masteryTarget || 1,
+        requeueStrategy: settings?.requeueStrategy ?? "round_waves",
+      });
+      commitQueueTransition(nextQ, 420);
     } else {
-      setCleanRecallCount((prev) => ({ ...prev, [activeCard.id]: nextClean }));
-      if (!nextMastered.includes(activeCard.id)) {
-        nextMastered = [...nextMastered, activeCard.id];
-        setMasteredCardIds(nextMastered);
-        statsRef.current.masteredCardIds = nextMastered;
-      }
-    }
-
-    if (cardIndex < nextQueue.length - 1) {
-      setTimeout(() => {
-        setCardIndex((c) => c + 1);
-        setHasMistakeOnCurrentCard(false);
-        setAttemptsOnCurrentCard(0);
-      }, 450);
-    } else {
-      finishSession(nextMastered, statsRef.current.weakCardIds);
+      const nextQ = recordCardNeedsRetry(queueState, activeCard.id, {
+        adaptiveMastery: settings?.adaptiveMastery ?? true,
+        requeueStrategy: settings?.requeueStrategy ?? "round_waves",
+      });
+      commitQueueTransition(nextQ, 420);
     }
   };
 
-  // --- TILE SCRAMBLE LOGIC WITH DUPLICATE WORD TOLERANCE ---
+  // --- SKIP FOR NOW (Defers to end of current round, zero fake mastery / zero FSRS lie) ---
+  const handleSkipForNow = () => {
+    if (!activeCard) return;
+    sounds.playTileSnap();
+    const nextQ = skipCardForNow(queueState, activeCard.id);
+    commitQueueTransition(nextQ, 0);
+  };
+
+  // --- I KNOW THIS (Immediate retirement as known + saves Easy/Mastered to SQLite) ---
+  const handleMarkKnownShortcut = () => {
+    if (!activeCard) return;
+    sounds.playMatchSuccess();
+    const nextStreak = streak + 1;
+    setStreak(nextStreak);
+    if (nextStreak > maxStreak) {
+      setMaxStreak(nextStreak);
+      statsRef.current.maxStreak = nextStreak;
+    }
+
+    applyLocalAttemptSnapshot(activeCard.id, {
+      hintsUsed: 0,
+      knownShortcut: true,
+      scaffoldLevelCompleted: 6,
+    });
+    const nextQ = markCardKnownShortcut(queueState, activeCard.id);
+    commitQueueTransition(nextQ, 0);
+  };
+
+  // --- TILE SCRAMBLE LOGIC ---
   const handleTileClick = (clickedTile: { id: string; word: string; originalIdx: number }) => {
     const nextExpectedIdx = assembledTiles.length;
     if (nextExpectedIdx >= targetWords.length) return;
@@ -397,14 +516,14 @@ export default function KeywordMemorizer({
 
       if (assembledTiles.length + 1 === targetWords.length) {
         sounds.playMatchSuccess();
-        handleCardSuccess();
+        handleCardCompleted();
       }
     } else {
       sounds.playError();
       setStreak(0);
       setTileErrorId(clickedTile.id);
       setTimeout(() => setTileErrorId(null), 400);
-      recordCardMistake();
+      recordNonPenalizingTypo();
     }
   };
 
@@ -420,12 +539,9 @@ export default function KeywordMemorizer({
     if (!matchingTile) return;
 
     sounds.playTileSnap();
-    setHasMistakeOnCurrentCard(true);
-    if (activeCard && !weakCardIds.includes(activeCard.id)) {
-      const updatedWeak = [...weakCardIds, activeCard.id];
-      setWeakCardIds(updatedWeak);
-      statsRef.current.weakCardIds = updatedWeak;
-    }
+    const nextHints = hintsUsedOnCard + 1;
+    setHintsUsedOnCard(nextHints);
+    setStreak(0);
 
     setAssembledTiles((prev) => [
       ...prev,
@@ -439,7 +555,7 @@ export default function KeywordMemorizer({
 
     if (assembledTiles.length + 1 === targetWords.length) {
       sounds.playMatchSuccess();
-      handleCardSuccess(true);
+      handleCardCompleted(nextHints);
     }
   };
 
@@ -478,12 +594,8 @@ export default function KeywordMemorizer({
     const target = vanishingWordTokens[vanishingWordIdx];
     setVanishingRevealedIds((prev) => new Set(prev).add(target.id));
     setVanishingErrorNotice(null);
-    setHasMistakeOnCurrentCard(true);
-    if (activeCard && !weakCardIds.includes(activeCard.id)) {
-      const updatedWeak = [...weakCardIds, activeCard.id];
-      setWeakCardIds(updatedWeak);
-      statsRef.current.weakCardIds = updatedWeak;
-    }
+    setHintsUsedOnCard((h) => h + 1);
+    setStreak(0);
     sounds.playTileSnap();
     vanishingInputRef.current?.focus();
   };
@@ -517,28 +629,18 @@ export default function KeywordMemorizer({
     if (nextWordIdx >= vanishingWordTokens.length) {
       sounds.playMatchSuccess();
 
-      if (vanishingLevel < 5) {
+      if (vanishingLevel < 6) {
         const nextLvl = (vanishingLevel + 1) as VanishingLevel;
         setTimeout(() => {
           setVanishingLevel(nextLvl);
-          if (nextLvl === 5) setGhostRun(1);
           setVanishingRevealedIds(new Set());
           setVanishingWordIdx(0);
           setVanishingTypedInput("");
           setVanishingErrorNotice(null);
           vanishingInputRef.current?.focus();
         }, 400);
-      } else if (vanishingLevel === 5 && ghostRun === 1) {
-        setTimeout(() => {
-          setGhostRun(2);
-          setVanishingRevealedIds(new Set());
-          setVanishingWordIdx(0);
-          setVanishingTypedInput("");
-          setVanishingErrorNotice("Final Level: Blind Ghost — Word lengths are now hidden!");
-          vanishingInputRef.current?.focus();
-        }, 400);
       } else {
-        handleCardSuccess();
+        handleCardCompleted();
       }
     }
   };
@@ -548,7 +650,7 @@ export default function KeywordMemorizer({
     setVanishingInputError(true);
     if (notice) setVanishingErrorNotice(notice);
     setStreak(0);
-    recordCardMistake();
+    recordNonPenalizingTypo();
     setTimeout(() => setVanishingInputError(false), 350);
   };
 
@@ -656,63 +758,79 @@ export default function KeywordMemorizer({
         setMaxStreak(nextStreak);
         statsRef.current.maxStreak = nextStreak;
       }
-      setTimeout(() => handleCardSuccess(), 700);
+      setTimeout(() => handleCardCompleted(), 650);
     } else {
       sounds.playError();
       setStreak(0);
-      recordCardMistake();
+      recordNonPenalizingTypo();
     }
   };
 
   const handleDiffPeekHint = () => {
     if (settings?.allowHints === false || !activeCard) return;
     setDiffPeekActive(true);
-    setHasMistakeOnCurrentCard(true);
-    if (!weakCardIds.includes(activeCard.id)) {
-      const updatedWeak = [...weakCardIds, activeCard.id];
-      setWeakCardIds(updatedWeak);
-      statsRef.current.weakCardIds = updatedWeak;
-    }
+    setHintsUsedOnCard((h) => h + 1);
+    setStreak(0);
     sounds.playTileSnap();
-    setTimeout(() => setDiffPeekActive(false), 2500);
+    setTimeout(() => setDiffPeekActive(false), 2800);
   };
 
-  const handleSkipCard = () => {
-    if (!activeCard) return;
-    sounds.playMatchSuccess();
-    const nextStreak = streak + 1;
-    setStreak(nextStreak);
-    if (nextStreak > maxStreak) {
-      setMaxStreak(nextStreak);
-      statsRef.current.maxStreak = nextStreak;
-    }
+  const handleRevealDiffGoldStandard = () => {
+    setDiffGoldRevealed(true);
+    setHintsUsedOnCard((h) => Math.max(1, h + 1));
+    setStreak(0);
+    sounds.playTileSnap();
+  };
 
-    const nextMastered = masteredCardIds.includes(activeCard.id)
-      ? masteredCardIds
-      : [...masteredCardIds, activeCard.id];
-    const filteredWeak = weakCardIds.filter((id) => id !== activeCard.id);
-    setMasteredCardIds(nextMastered);
-    setWeakCardIds(filteredWeak);
-    statsRef.current.masteredCardIds = nextMastered;
-    statsRef.current.weakCardIds = filteredWeak;
+  // --- EXTREME MODE (NO-HELP BLIND RECALL + SIMILARITY CHECK) ---
+  const extremeThreshold = settings?.extremeSimilarityThreshold || 80;
 
-    const targetClean = settings?.masteryTarget || 1;
-    setCleanRecallCount((prev) => ({ ...prev, [activeCard.id]: targetClean }));
-    setHasMistakeOnCurrentCard(false);
-    setAttemptsOnCurrentCard(0);
+  const handleCheckExtremeSimilarity = () => {
+    if (!userTyped.trim() || !activeCard) return;
+    const evaluation = evaluateExtremeRecallSimilarity(
+      activeCard.back,
+      userTyped,
+      {
+        forgivingAccents,
+        ignorePunctuation: settings?.ignorePunctuation ?? true,
+        caseSensitive: settings?.caseSensitive ?? false,
+      },
+      extremeThreshold
+    );
+    setExtremeAnalysis(evaluation);
 
-    if (cardIndex < cardQueue.length - 1) {
-      setCardIndex((c) => c + 1);
+    if (evaluation.passed) {
+      sounds.playMatchSuccess();
+      const nextStreak = streak + 1;
+      setStreak(nextStreak);
+      if (nextStreak > maxStreak) {
+        setMaxStreak(nextStreak);
+        statsRef.current.maxStreak = nextStreak;
+      }
+      if (nextStreak > 0 && nextStreak % 5 === 0) sounds.playStreak();
+      setTimeout(() => handleCardCompleted(), 950);
     } else {
-      finishSession(nextMastered, filteredWeak);
+      sounds.playError();
+      setStreak(0);
+      recordNonPenalizingTypo();
     }
+  };
+
+  const handleExtremeRevealAndRetry = () => {
+    setExtremeRevealedAfterSubmit(true);
+    setHintsUsedOnCard((h) => Math.max(1, h + 1));
+    setStreak(0);
+    sounds.playTileSnap();
   };
 
   const scrambleProgressPct =
     targetWords.length > 0 ? Math.round((assembledTiles.length / targetWords.length) * 100) : 0;
 
-  const isRetryCard = cardIndex >= cards.length;
-  const displayedCardNum = Math.min(masteredCardIds.length + 1, cards.length);
+  const isRetryRound = queueState.roundNumber > 1;
+  const isDeferredPass =
+    activeCard && queueState.deferredInRoundIds.includes(activeCard.id);
+  const masteryBadge = getMasteryBadgeMeta(activeCard);
+
   const formatClock = (secs: number) =>
     `${Math.floor(secs / 60)}:${(secs % 60).toString().padStart(2, "0")}`;
 
@@ -720,8 +838,8 @@ export default function KeywordMemorizer({
     <div className="memorize-engine">
       {/* Header */}
       <div className="memorize-header">
-        <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
-          <button className="notion-btn secondary" onClick={onExit} title="Exit to Launcher">
+        <div style={{ display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" }}>
+          <button className="notion-btn secondary" onClick={onExit} title="Exit (progress so far is already saved)">
             ← Exit
           </button>
           <div>
@@ -729,10 +847,27 @@ export default function KeywordMemorizer({
               Keyword & Verbatim Memoriser
             </span>
             <h2 style={{ margin: 0, fontSize: "1.15rem", fontWeight: 700 }}>
-              Card {displayedCardNum} of {cards.length}
+              {isRetryRound
+                ? `Round ${queueState.roundNumber} Retry (${queueState.cursor + 1} of ${queueState.activeRoundIds.length})`
+                : `Card ${queueState.cursor + 1} of ${queueState.activeRoundIds.length}`}
             </h2>
           </div>
-          {isRetryCard && (
+
+          <span
+            style={{
+              fontSize: "0.73rem",
+              fontWeight: 700,
+              padding: "3px 9px",
+              borderRadius: "99px",
+              backgroundColor: masteryBadge.bg,
+              color: masteryBadge.color,
+            }}
+            title="Live word-for-word mastery level for this card"
+          >
+            {masteryBadge.label}
+          </span>
+
+          {isRetryRound && (
             <span
               style={{
                 fontSize: "0.72rem",
@@ -743,12 +878,27 @@ export default function KeywordMemorizer({
                 color: "var(--warning-color)",
               }}
             >
-              Adaptive Retry
+              🌊 Round {queueState.roundNumber} Wave
+            </span>
+          )}
+
+          {isDeferredPass && !isRetryRound && (
+            <span
+              style={{
+                fontSize: "0.72rem",
+                fontWeight: 700,
+                padding: "3px 8px",
+                borderRadius: "99px",
+                backgroundColor: "rgba(100, 116, 139, 0.14)",
+                color: "var(--text-secondary)",
+              }}
+            >
+              Deferred Card
             </span>
           )}
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" }}>
           {/* Mode Switcher */}
           <div className="memorize-mode-segmented-mini">
             <button
@@ -761,13 +911,20 @@ export default function KeywordMemorizer({
               className={`segmented-mini-btn ${subMode === "vanishing" ? "active" : ""}`}
               onClick={() => setSubMode("vanishing")}
             >
-              Vanishing Letters
+              Vanishing Ladder
             </button>
             <button
               className={`segmented-mini-btn ${subMode === "diff-racer" ? "active" : ""}`}
               onClick={() => setSubMode("diff-racer")}
             >
               Verbatim Diff
+            </button>
+            <button
+              className={`segmented-mini-btn ${subMode === "extreme" ? "active" : ""}`}
+              onClick={() => setSubMode("extreme")}
+              title="Type the definition completely from scratch with no help and check similarity"
+            >
+              🔥 Extreme
             </button>
           </div>
 
@@ -820,13 +977,20 @@ export default function KeywordMemorizer({
 
       {/* Front Prompt Question */}
       <div className="memorize-prompt-box">
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: "8px" }}>
           <span style={{ fontSize: "0.75rem", textTransform: "uppercase", fontWeight: 700, color: "var(--accent-color)", letterSpacing: "0.5px" }}>
             Target Term / Prompt
           </span>
-          <span style={{ fontSize: "0.78rem", color: "var(--text-muted)" }}>
-            Step {cardIndex + 1} of {cardQueue.length}
-          </span>
+          <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+            {hintsUsedOnCard > 0 && (
+              <span style={{ fontSize: "0.74rem", fontWeight: 700, color: "var(--warning-color)" }}>
+                {hintsUsedOnCard} hint{hintsUsedOnCard > 1 ? "s" : ""} used (queued for retry)
+              </span>
+            )}
+            <span style={{ fontSize: "0.78rem", color: "var(--text-muted)" }}>
+              Mastered {queueState.masteredIds.length} / {cards.length}
+            </span>
+          </div>
         </div>
         <div style={{ fontSize: "1.25rem", fontWeight: 700, marginTop: "6px", color: "var(--text-primary)", lineHeight: 1.4 }}>
           <MathText as="span">{activeCard?.front || ""}</MathText>
@@ -857,7 +1021,7 @@ export default function KeywordMemorizer({
                     style={{ fontSize: "0.78rem", padding: "4px 8px", display: "flex", alignItems: "center", gap: "4px" }}
                     onClick={handleScrambleHint}
                     disabled={assembledTiles.length >= targetWords.length}
-                    title="Place next expected word tile"
+                    title="Place next expected word tile (marks card for retry)"
                   >
                     <HelpCircle size={13} /> Hint
                   </button>
@@ -886,7 +1050,7 @@ export default function KeywordMemorizer({
             <div className="slots-container">
               {assembledTiles.length === 0 ? (
                 <div className="slots-empty-placeholder">
-                  <span>Tap the word tiles below in the exact verbatim sequence...</span>
+                  <span>Tap the word tiles below in sequence (typos/misclicks don't penalize recall unless you use Hint)...</span>
                 </div>
               ) : (
                 assembledTiles.map((t, idx) => (
@@ -921,7 +1085,7 @@ export default function KeywordMemorizer({
                 </div>
               ) : availableTiles.length === 0 ? (
                 <div style={{ padding: "12px", textAlign: "center", color: "var(--success-color)", fontWeight: 600, fontSize: "0.9rem" }}>
-                  ✨ All tiles placed! Verifying answer...
+                  ✨ All tiles placed! Saving mastery...
                 </div>
               ) : (
                 availableTiles.map((tile) => (
@@ -939,52 +1103,30 @@ export default function KeywordMemorizer({
         </div>
       )}
 
-      {/* SUB-MODE 2: VANISHING LETTERS */}
+      {/* SUB-MODE 2: VANISHING LADDER */}
       {subMode === "vanishing" && (
         <div className="scramble-arena">
           <div className="vanishing-ladder" style={{ margin: "0 0 10px 0" }}>
             <span style={{ fontSize: "0.8rem", fontWeight: 700, color: "var(--text-secondary)" }}>
               Vanishing Ladder:
             </span>
-            {([1, 2, 3, 4, 5] as VanishingLevel[]).map((lvl) => {
-              const labels = [
-                "1. Full Read",
-                "2. 25% Vanished",
-                "3. 50% Vanished",
-                "4. First-Letter",
-                vanishingLevel === 5
-                  ? ghostRun === 2
-                    ? "5. Blind Ghost"
-                    : "5. Ghost (1/2)"
-                  : "5. Ghost & Blind",
-              ];
-              return (
-                <button
-                  key={lvl}
-                  className={`ladder-step ${vanishingLevel === lvl ? "active" : ""}`}
-                  onClick={() => {
-                    if (vanishingLevel === 5 && lvl === 5) {
-                      setGhostRun((r) => (r === 1 ? 2 : 1));
-                    } else {
-                      setVanishingLevel(lvl);
-                      if (lvl === 5) setGhostRun(1);
-                    }
-                    setVanishingRevealedIds(new Set());
-                    setVanishingWordIdx(0);
-                    setVanishingTypedInput("");
-                    setVanishingErrorNotice(null);
-                    vanishingInputRef.current?.focus();
-                  }}
-                  title={
-                    lvl === 5
-                      ? "Step 5 includes Ghost (with letter counts) followed by Blind Ghost (lengths hidden)"
-                      : undefined
-                  }
-                >
-                  {labels[lvl - 1]}
-                </button>
-              );
-            })}
+            {VANISHING_LADDER_LEVELS.map((lvl) => (
+              <button
+                key={lvl}
+                className={`ladder-step ${vanishingLevel === lvl ? "active" : ""}`}
+                onClick={() => {
+                  setVanishingLevel(lvl);
+                  setVanishingRevealedIds(new Set());
+                  setVanishingWordIdx(0);
+                  setVanishingTypedInput("");
+                  setVanishingErrorNotice(null);
+                  vanishingInputRef.current?.focus();
+                }}
+                title={VANISHING_LADDER_DESCRIPTIONS[lvl]}
+              >
+                {VANISHING_LADDER_LABELS[lvl]}
+              </button>
+            ))}
           </div>
 
           <div className="memorize-card-box">
@@ -1002,7 +1144,7 @@ export default function KeywordMemorizer({
                 const isCurrent = wordOrder === vanishingWordIdx;
                 const isRevealed = vanishingRevealedIds.has(token.id);
                 const isHidden = isTokenHiddenAtLevel(token, wordOrder, vanishingLevel, vanishingRevealedIds);
-                const isBlindGhost = vanishingLevel === 5 && ghostRun === 2;
+                const isBlindGhost = vanishingLevel === 6;
 
                 let renderedWord = token.cleanWord;
                 if (isHidden) {
@@ -1062,17 +1204,17 @@ export default function KeywordMemorizer({
                   : settings?.firstLetterSpeed
                   ? "First-Letter Speed Mode — type the first letter of the highlighted word"
                   : vanishingWordTokens[vanishingWordIdx]?.isFollowedByNewline
-                  ? vanishingLevel === 5
-                    ? ghostRun === 2
-                      ? "Blind Ghost (Lengths Hidden) — type word and press Enter for new line ↵"
-                      : "Ghost Run 1/2 — type word and press Enter for new line ↵"
+                  ? vanishingLevel === 6
+                    ? "Blind Ghost (Lengths Hidden) — type word and press Enter for new line ↵"
+                    : vanishingLevel === 5
+                    ? "Ghost — type word and press Enter for new line ↵"
                     : "End of line — type word and press Enter for new line ↵"
                   : matchOptions.ignorePunctuation === false && vanishingWordTokens[vanishingWordIdx]?.suffix
                   ? `Type word with "${vanishingWordTokens[vanishingWordIdx].suffix}" and press Space`
+                  : vanishingLevel === 6
+                  ? "Blind Ghost (Lengths Hidden) — type word and press Space"
                   : vanishingLevel === 5
-                  ? ghostRun === 2
-                    ? "Blind Ghost (Lengths Hidden) — type word and press Space"
-                    : "Ghost Run 1/2 — type word and press Space"
+                  ? "Ghost — type word and press Space"
                   : "Type word and press Space to advance"
               }
               value={vanishingTypedInput}
@@ -1101,7 +1243,7 @@ export default function KeywordMemorizer({
               <button
                 className="notion-btn secondary"
                 onClick={handleVanishingHint}
-                title="Reveal current word (Tab key)"
+                title="Reveal current word (Tab key — marks card for retry)"
                 style={{ display: "flex", alignItems: "center", gap: "6px" }}
               >
                 <HelpCircle size={15} /> Hint
@@ -1111,7 +1253,7 @@ export default function KeywordMemorizer({
             <button
               className="notion-btn secondary"
               onClick={handleVanishingResetLevel}
-              title="Restart this card"
+              title="Restart this level"
               style={{ display: "flex", alignItems: "center", gap: "6px" }}
             >
               <RotateCcw size={15} />
@@ -1176,7 +1318,7 @@ export default function KeywordMemorizer({
 
             <div className="diff-editor-bottom">
               <span className="diff-keyboard-hint">
-                Press <kbd>Ctrl</kbd> + <kbd>Enter</kbd> to check
+                Press <kbd>Ctrl</kbd> + <kbd>Enter</kbd> to check (edit & re-check typos freely without penalty!)
               </span>
               <span className="diff-word-counter">
                 {userTyped.trim() ? userTyped.trim().split(/\s+/).length : 0} words typed
@@ -1184,13 +1326,18 @@ export default function KeywordMemorizer({
             </div>
           </div>
 
-          <div style={{ display: "flex", gap: "10px", marginTop: "14px" }}>
+          <div style={{ display: "flex", gap: "10px", marginTop: "14px", flexWrap: "wrap" }}>
             <button className="notion-btn" onClick={handleCheckVerbatim} disabled={!userTyped.trim()}>
               <CheckCircle2 size={16} /> Check Verbatim Match
             </button>
             {settings?.allowHints !== false && (
               <button className="notion-btn secondary" onClick={handleDiffPeekHint}>
                 <HelpCircle size={15} /> Peek Hint
+              </button>
+            )}
+            {diffAnalysis && diffAnalysis.accuracyPct < 95 && !diffGoldRevealed && (
+              <button className="notion-btn secondary" onClick={handleRevealDiffGoldStandard}>
+                <Eye size={15} /> Reveal Target Answer (Hint)
               </button>
             )}
           </div>
@@ -1230,26 +1377,38 @@ export default function KeywordMemorizer({
                     className={`diff-token diff-token--${dt.type} ${dt.isKeyword ? "keyword-highlight" : ""}`}
                     title={
                       dt.type === "missing"
-                        ? `Missing expected word: ${dt.expected}`
+                        ? diffGoldRevealed
+                          ? `Missing word: ${dt.expected}`
+                          : "Missing expected word (fix above or click Reveal Target Answer)"
                         : dt.type === "typo"
-                        ? `Typo! Expected: ${dt.expected}`
+                        ? "Check spelling/word order"
                         : dt.type === "extra"
                         ? "Extraneous word"
                         : "Exact match"
                     }
                   >
-                    {dt.text}
+                    {dt.type === "missing" && !diffGoldRevealed ? "____" : dt.text}
                   </span>
                 ))}
               </div>
 
-              {diffAnalysis.accuracyPct < 95 && (
+              {diffGoldRevealed && activeCard && (
                 <div className="gold-standard-card">
-                  <div style={{ display: "flex", alignItems: "center", gap: "6px", marginBottom: "4px" }}>
-                    <Sparkles size={14} color="var(--accent-color)" />
-                    <strong style={{ fontSize: "0.85rem", color: "var(--accent-color)" }}>
-                      Target Definition (Gold Standard):
-                    </strong>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", marginBottom: "6px", flexWrap: "wrap" }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                      <Sparkles size={14} color="var(--accent-color)" />
+                      <strong style={{ fontSize: "0.85rem", color: "var(--accent-color)" }}>
+                        Target Definition (Gold Standard):
+                      </strong>
+                    </div>
+                    <button
+                      type="button"
+                      className="notion-btn secondary"
+                      style={{ fontSize: "0.76rem", padding: "3px 10px" }}
+                      onClick={() => handleCardCompleted(Math.max(1, hintsUsedOnCard))}
+                    >
+                      Queue for Retry & Next <ChevronRight size={13} />
+                    </button>
                   </div>
                   <div style={{ fontSize: "0.95rem", lineHeight: 1.5, color: "var(--text-primary)" }}>
                     <MathText as="span">{activeCard.back}</MathText>
@@ -1261,13 +1420,246 @@ export default function KeywordMemorizer({
         </div>
       )}
 
-      {/* Footer Navigation */}
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: "18px", paddingTop: "14px", borderTop: "1px solid var(--border-color)" }}>
-        <button className="notion-btn secondary" onClick={handleSkipCard} style={{ fontSize: "0.82rem" }}>
-          Skip Card <ChevronRight size={14} />
-        </button>
+      {/* SUB-MODE 4: EXTREME MODE (NO-HELP DEFINITION RECALL + SIMILARITY ALGORITHM) */}
+      {subMode === "extreme" && (
+        <div className="diff-racer-arena">
+          <div
+            className="diff-editor-card"
+            style={{
+              borderColor: "rgba(225, 29, 72, 0.35)",
+              boxShadow: "0 3px 12px rgba(225, 29, 72, 0.05)",
+            }}
+          >
+            <div className="diff-editor-top">
+              <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+                <span
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: "5px",
+                    fontSize: "0.75rem",
+                    fontWeight: 800,
+                    textTransform: "uppercase",
+                    letterSpacing: "0.5px",
+                    padding: "3px 9px",
+                    borderRadius: "99px",
+                    backgroundColor: "rgba(225, 29, 72, 0.12)",
+                    color: "var(--danger-color)",
+                  }}
+                >
+                  <Flame size={13} /> Extreme Mode · Zero Assistance
+                </span>
+                <span style={{ fontWeight: 700, fontSize: "0.86rem", color: "var(--text-secondary)" }}>
+                  Target Similarity: {extremeThreshold}%+
+                </span>
+              </div>
+              <label className="diacritic-toggle-label">
+                <input
+                  type="checkbox"
+                  checked={forgivingAccents}
+                  onChange={(e) => setForgivingAccents(e.target.checked)}
+                />
+                <span>Forgive Accents/Diacritics</span>
+              </label>
+            </div>
+
+            <textarea
+              ref={inputRef}
+              className="diff-textarea"
+              rows={4}
+              placeholder="Type the complete definition from pure memory (no hints, blanks, or word-count clues)..."
+              value={userTyped}
+              onChange={(e) => setUserTyped(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+                  e.preventDefault();
+                  handleCheckExtremeSimilarity();
+                }
+              }}
+            />
+
+            <div className="diff-editor-bottom">
+              <span className="diff-keyboard-hint">
+                Press <kbd>Ctrl</kbd> + <kbd>Enter</kbd> to evaluate similarity
+              </span>
+              <span className="diff-word-counter">
+                {userTyped.trim() ? userTyped.trim().split(/\s+/).length : 0} words typed
+              </span>
+            </div>
+          </div>
+
+          <div style={{ display: "flex", gap: "10px", marginTop: "4px", flexWrap: "wrap" }}>
+            <button
+              className="notion-btn"
+              onClick={handleCheckExtremeSimilarity}
+              disabled={!userTyped.trim()}
+            >
+              <CheckCircle2 size={16} /> Check Similarity
+            </button>
+            {extremeAnalysis && !extremeAnalysis.passed && !extremeRevealedAfterSubmit && (
+              <button
+                className="notion-btn secondary"
+                onClick={handleExtremeRevealAndRetry}
+                title="Give up on blind recall for now, view target answer, and queue this card for retry"
+              >
+                <Eye size={15} /> Give Up & View Target (Queues Retry)
+              </button>
+            )}
+          </div>
+
+          {extremeAnalysis && (
+            <div className="diff-analysis-box">
+              <div className="diff-score-row">
+                <div
+                  className="diff-score-pill"
+                  style={{
+                    borderColor: extremeAnalysis.passed
+                      ? "var(--success-color)"
+                      : "var(--danger-color)",
+                  }}
+                >
+                  <span
+                    className="score-num"
+                    style={{
+                      color: extremeAnalysis.passed
+                        ? "var(--success-color)"
+                        : "var(--danger-color)",
+                    }}
+                  >
+                    {extremeAnalysis.similarityPct}%
+                  </span>
+                  <span className="score-desc">
+                    Overall Similarity {extremeAnalysis.passed ? "✓ Passed" : `(Need ${extremeThreshold}%)`}
+                  </span>
+                </div>
+
+                <div className="diff-score-pill">
+                  <span className="score-num" style={{ color: "var(--accent-color)", fontSize: "1.1rem" }}>
+                    {extremeAnalysis.keywordRecallPct}%
+                  </span>
+                  <span className="score-desc">Key Concepts</span>
+                </div>
+
+                <div className="diff-score-pill">
+                  <span className="score-num" style={{ color: "var(--text-primary)", fontSize: "1.1rem" }}>
+                    {extremeAnalysis.verbatimPct}%
+                  </span>
+                  <span className="score-desc">Exact Order</span>
+                </div>
+
+                <span style={{ fontSize: "0.84rem", color: "var(--text-secondary)", marginLeft: "auto" }}>
+                  {extremeAnalysis.passed
+                    ? "✨ Recall verified! Advancing..."
+                    : "Refine your answer above and re-check, or reveal target to retry later."}
+                </span>
+              </div>
+
+              {!extremeAnalysis.passed && !extremeRevealedAfterSubmit && (
+                <div style={{ marginTop: "12px", fontSize: "0.86rem", color: "var(--text-secondary)", lineHeight: 1.5 }}>
+                  <strong>Blind Feedback:</strong> You matched{" "}
+                  <strong>{extremeAnalysis.matchedKeywords.length}</strong> of{" "}
+                  <strong>
+                    {extremeAnalysis.matchedKeywords.length + extremeAnalysis.missingKeywords.length}
+                  </strong>{" "}
+                  key terms ({extremeAnalysis.conceptOverlapPct}% concept overlap). Missing words stay hidden in Extreme Mode unless you click{" "}
+                  <em>Give Up &amp; View Target</em>.
+                </div>
+              )}
+
+              {(extremeAnalysis.passed || extremeRevealedAfterSubmit) && (
+                <>
+                  <div className="diff-legend-bar">
+                    <span className="legend-chip legend-exact">● Exact</span>
+                    <span className="legend-chip legend-typo">● Typo / Close</span>
+                    <span className="legend-chip legend-missing">● Missing</span>
+                    <span className="legend-chip legend-extra">● Extra</span>
+                  </div>
+
+                  <div className="diff-tokens-stream">
+                    {extremeAnalysis.diff.tokens.map((dt, idx) => (
+                      <span
+                        key={idx}
+                        className={`diff-token diff-token--${dt.type} ${dt.isKeyword ? "keyword-highlight" : ""}`}
+                      >
+                        {dt.text}
+                      </span>
+                    ))}
+                  </div>
+                </>
+              )}
+
+              {extremeRevealedAfterSubmit && activeCard && (
+                <div className="gold-standard-card">
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: "8px",
+                      marginBottom: "6px",
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                      <Sparkles size={14} color="var(--accent-color)" />
+                      <strong style={{ fontSize: "0.85rem", color: "var(--accent-color)" }}>
+                        Target Definition:
+                      </strong>
+                    </div>
+                    <button
+                      type="button"
+                      className="notion-btn secondary"
+                      style={{ fontSize: "0.76rem", padding: "3px 10px" }}
+                      onClick={() => handleCardCompleted(Math.max(1, hintsUsedOnCard))}
+                    >
+                      Queue for Retry & Next <ChevronRight size={13} />
+                    </button>
+                  </div>
+                  <div style={{ fontSize: "0.95rem", lineHeight: 1.5, color: "var(--text-primary)" }}>
+                    <MathText as="span">{activeCard.back}</MathText>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Footer Navigation: Two Explicit Actions ('Skip for Now' vs 'I Know This') */}
+      <div
+        style={{
+          display: "flex",
+          justifyContent: "space-between",
+          alignItems: "center",
+          flexWrap: "wrap",
+          gap: "10px",
+          marginTop: "18px",
+          paddingTop: "14px",
+          borderTop: "1px solid var(--border-color)",
+        }}
+      >
+        <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+          <button
+            type="button"
+            className="notion-btn secondary"
+            onClick={handleSkipForNow}
+            style={{ fontSize: "0.82rem" }}
+            title="Defer this card to the very end of the current round without altering FSRS or mastery"
+          >
+            Skip for Now <ChevronRight size={14} />
+          </button>
+          <button
+            type="button"
+            className="notion-btn secondary"
+            onClick={handleMarkKnownShortcut}
+            style={{ fontSize: "0.82rem", color: "var(--success-color)", borderColor: "rgba(16, 185, 129, 0.35)" }}
+            title="Already know this definition cold? Retire it from this session and mark mastered"
+          >
+            <Check size={14} /> I Know This
+          </button>
+        </div>
         <span style={{ fontSize: "0.85rem", color: "var(--text-secondary)", fontWeight: 600 }}>
-          Mastered {masteredCardIds.length} of {cards.length}
+          Mastered {queueState.masteredIds.length} of {cards.length}
         </span>
       </div>
     </div>

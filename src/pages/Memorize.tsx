@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import {
   Deck,
   Flashcard,
@@ -6,10 +6,15 @@ import {
   getFlashcards,
   getDueFlashcards,
   getAllFlashcards,
-  reviewFlashcard,
+  recordCardMemorizeAttempt,
   addRevisionHistory,
 } from "../services/db";
-import { Rating, scoreToRating } from "../services/fsrs";
+import { scoreToRating } from "../services/fsrs";
+import {
+  classifyCardKnowledge,
+  sortCardsBySmartPriority,
+  type MemorizeAttemptInput,
+} from "../services/memorizeMastery";
 import { triggerBackgroundSyncIfEnabled } from "../services/syncEngine";
 import MemorizeLauncher, { MemorizeModeType } from "./memorize/MemorizeLauncher";
 import TextMemorizer, { TextMemorizeResult } from "./memorize/TextMemorizer";
@@ -64,9 +69,6 @@ interface StagedSession {
   source: "launcher" | "deck_view" | "scratchpad" | "retry_all" | "weak_spots";
 }
 
-/**
- * Fisher-Yates array shuffle
- */
 function shuffleArray<T>(items: T[]): T[] {
   const arr = [...items];
   for (let i = arr.length - 1; i > 0; i--) {
@@ -99,6 +101,12 @@ export default function MemorizePage({ currentNav, setCurrentNav }: MemorizePage
   const [originReturnNav, setOriginReturnNav] = useState<
     MemorizePageProps["currentNav"]["returnNav"] | null
   >(currentNav.returnNav || null);
+
+  // Live per-session persistence tracking refs (so every card outcome saves immediately to SQLite!)
+  const firstOutcomeRecordedIdsRef = useRef<Set<string>>(new Set());
+  const fsrsUpdatedIdsRef = useRef<Set<string>>(new Set());
+  const latestCardsMapRef = useRef<Record<string, Flashcard>>({});
+  const pendingWritesRef = useRef<Promise<unknown>[]>([]);
 
   useEffect(() => {
     setOriginReturnNav(currentNav.returnNav || null);
@@ -216,13 +224,16 @@ export default function MemorizePage({ currentNav, setCurrentNav }: MemorizePage
     setActiveMode(mode);
     setSessionTitle(stagedSession.title);
 
+    firstOutcomeRecordedIdsRef.current = new Set();
+    fsrsUpdatedIdsRef.current = new Set();
+    pendingWritesRef.current = [];
+
     if (stagedSession.quickPassage) {
-      // Quick passage session
       setQuickPassage(stagedSession.quickPassage);
       setCards([]);
       setActiveCardsQueue([]);
+      latestCardsMapRef.current = {};
     } else {
-      // Deck session: apply textable filter, Focus Scope, Order, Limit, and Direction
       setQuickPassage(null);
       const baseCards = filterTextableCards(stagedSession.cards);
       if (baseCards.length === 0) {
@@ -231,46 +242,32 @@ export default function MemorizePage({ currentNav, setCurrentNav }: MemorizePage
         return;
       }
 
-      // 1. FOCUS SCOPE FILTER
+      const now = new Date();
+
+      // 1. FOCUS SCOPE FILTER (Using live classifyCardKnowledge — no forever-lapse bug!)
       let filteredCards = [...baseCards];
       if (settings.focusScope === "unlearned_and_struggling") {
-        const matching = baseCards.filter(
-          (c) =>
-            c.state === 0 ||
-            c.reps === 0 ||
-            (c.lapses && c.lapses > 0) ||
-            c.state === 1 ||
-            c.state === 3 ||
-            c.difficulty >= 6.5
-        );
-        if (matching.length > 0) {
-          filteredCards = matching;
-        }
+        const matching = baseCards.filter((c) => classifyCardKnowledge(c, now).tier !== "strong");
+        filteredCards = matching.length > 0 ? matching : sortCardsBySmartPriority(baseCards, now);
       } else if (settings.focusScope === "struggling_only") {
-        const matching = baseCards.filter(
-          (c) => (c.lapses && c.lapses > 0) || c.state === 1 || c.state === 3 || c.difficulty >= 6.5
-        );
-        if (matching.length > 0) {
-          filteredCards = matching;
-        }
+        const matching = baseCards.filter((c) => classifyCardKnowledge(c, now).tier === "struggling");
+        filteredCards = matching.length > 0 ? matching : sortCardsBySmartPriority(baseCards, now);
       } else if (settings.focusScope === "new_only") {
-        const matching = baseCards.filter((c) => c.state === 0 || (c.reps === 0 && !c.last_review));
-        if (matching.length > 0) {
-          filteredCards = matching;
-        }
+        const matching = baseCards.filter((c) => classifyCardKnowledge(c, now).tier === "new");
+        filteredCards = matching.length > 0 ? matching : sortCardsBySmartPriority(baseCards, now);
       }
 
       // 2. QUEUE ORDER
-      if (settings.cardOrder === "shuffled") {
+      if (settings.cardOrder === "smart_priority") {
+        filteredCards = sortCardsBySmartPriority(filteredCards, now);
+      } else if (settings.cardOrder === "shuffled") {
         filteredCards = shuffleArray(filteredCards);
       } else if (settings.cardOrder === "hardest_first") {
-        filteredCards.sort((a, b) => {
-          const diffA = a.difficulty || 5;
-          const diffB = b.difficulty || 5;
-          const lapsesA = a.lapses || 0;
-          const lapsesB = b.lapses || 0;
-          return lapsesB * 3 + diffB - (lapsesA * 3 + diffA);
-        });
+        filteredCards.sort(
+          (a, b) =>
+            classifyCardKnowledge(b, now).priorityScore -
+            classifyCardKnowledge(a, now).priorityScore
+        );
       }
 
       // 3. CARD LIMIT (Micro-burst sessions)
@@ -306,7 +303,9 @@ export default function MemorizePage({ currentNav, setCurrentNav }: MemorizePage
         });
       }
 
-      setCards(filteredCards);
+      // Keep canonical original-side card snapshot map for Retry All / Weak Spots Drill
+      latestCardsMapRef.current = Object.fromEntries(baseCards.map((c) => [c.id, c]));
+      setCards(baseCards);
       setActiveCardsQueue(filteredCards);
     }
 
@@ -326,73 +325,94 @@ export default function MemorizePage({ currentNav, setCurrentNav }: MemorizePage
     }
   };
 
+  /**
+   * Immediately persists each completed card's Memorise mastery & FSRS rating to SQLite
+   * so mid-session exits NEVER lose progress!
+   */
+  const handleImmediateCardOutcome = (cardId: string, attempt: MemorizeAttemptInput) => {
+    if (quickPassage || !cardId || cardId.startsWith("quick-")) return;
+
+    const isFirstOutcomeForCard = !firstOutcomeRecordedIdsRef.current.has(cardId);
+    firstOutcomeRecordedIdsRef.current.add(cardId);
+
+    const shouldApplyFsrs =
+      isFirstOutcomeForCard && sessionSettings.updateSpacedRepetition !== false;
+    if (shouldApplyFsrs) {
+      fsrsUpdatedIdsRef.current.add(cardId);
+    }
+
+    const writePromise = recordCardMemorizeAttempt(cardId, attempt, {
+      applyFsrs: shouldApplyFsrs,
+      logHistory: isFirstOutcomeForCard,
+    })
+      .then((res) => {
+        if (res?.updatedCard) {
+          latestCardsMapRef.current[cardId] = res.updatedCard;
+        }
+      })
+      .catch((err) => {
+        console.warn(`Failed to persist immediate Memorise outcome for card ${cardId}:`, err);
+      });
+
+    pendingWritesRef.current.push(writePromise);
+  };
+
+  const syncInMemoryCardsFromLatestSnapshots = () => {
+    if (Object.keys(latestCardsMapRef.current).length === 0) return;
+    setCards((prev) =>
+      prev.map((c) => latestCardsMapRef.current[c.id] || c)
+    );
+  };
+
+  const handleMidSessionExit = async () => {
+    if (pendingWritesRef.current.length > 0) {
+      await Promise.allSettled(pendingWritesRef.current);
+      pendingWritesRef.current = [];
+    }
+    syncInMemoryCardsFromLatestSnapshots();
+    if (firstOutcomeRecordedIdsRef.current.size > 0) {
+      window.dispatchEvent(new CustomEvent("oxide-deck-db-refresh"));
+      triggerBackgroundSyncIfEnabled("exit-memorize", true);
+    }
+    setGameState("launcher");
+  };
+
   const finalizeMemorizeSession = async ({
     summaryStats,
-    masteredIds,
-    weakIds,
   }: {
     summaryStats: SessionStats;
-    masteredIds: string[];
-    weakIds: string[];
   }) => {
-    setSessionStats(summaryStats);
+    if (pendingWritesRef.current.length > 0) {
+      await Promise.allSettled(pendingWritesRef.current);
+      pendingWritesRef.current = [];
+    }
+    syncInMemoryCardsFromLatestSnapshots();
+
+    const fsrsUpdatedCount = fsrsUpdatedIdsRef.current.size;
+    setSessionStats({
+      ...summaryStats,
+      ...(fsrsUpdatedCount > 0 ? { fsrsUpdatedCount } : {}),
+    });
     setGameState("summary");
 
-    let fsrsUpdatedCount = 0;
-    if (
-      !quickPassage &&
-      sessionSettings.updateSpacedRepetition !== false &&
-      activeCardsQueue.length > 0
-    ) {
-      const masteredSet = new Set(masteredIds);
-      const weakSet = new Set(weakIds);
-      const studiedCards = activeCardsQueue.filter(
-        (c) => masteredSet.has(c.id) || weakSet.has(c.id)
-      );
-
-      for (const card of studiedCards) {
-        const isWeak = weakSet.has(card.id);
-        const isMastered = masteredSet.has(card.id);
-
-        let rating: Rating;
-        if (isWeak && !isMastered) {
-          rating = Rating.Again;
-        } else if (isWeak && isMastered) {
-          rating = Rating.Hard;
-        } else if (summaryStats.accuracyPct >= 95 && summaryStats.maxStreak >= 5) {
-          rating = Rating.Easy;
-        } else {
-          rating = Rating.Good;
-        }
-
-        try {
-          await reviewFlashcard(card.id, rating);
-          fsrsUpdatedCount += 1;
-        } catch (err) {
-          console.warn(`Failed to update FSRS schedule for card ${card.id}:`, err);
-        }
-      }
-    }
-
-    if (fsrsUpdatedCount > 0) {
-      setSessionStats((prev) => (prev ? { ...prev, fsrsUpdatedCount } : prev));
-    }
-
     try {
-      await addRevisionHistory(
-        null,
-        "memorize",
-        summaryStats.accuracyPct,
-        scoreToRating(summaryStats.accuracyPct)
-      );
+      // Deck cards already logged per-card 'memorize' history rows via recordCardMemorizeAttempt;
+      // log a single summary row for quickPassage scratchpad sessions so study streaks count!
+      if (quickPassage || firstOutcomeRecordedIdsRef.current.size === 0) {
+        await addRevisionHistory(
+          null,
+          "memorize",
+          summaryStats.accuracyPct,
+          scoreToRating(summaryStats.accuracyPct)
+        );
+      }
       window.dispatchEvent(new CustomEvent("oxide-deck-db-refresh"));
       triggerBackgroundSyncIfEnabled("exit-memorize", true);
     } catch (e) {
-      console.warn("Failed to record memorize history:", e);
+      console.warn("Failed to finalize memorize history:", e);
     }
   };
 
-  // Callback when Text Memorizer completes
   const handleTextComplete = async (res: TextMemorizeResult) => {
     const itemsMastered =
       res.cardsMastered !== undefined ? res.cardsMastered : res.wordsMastered;
@@ -407,12 +427,9 @@ export default function MemorizePage({ currentNav, setCurrentNav }: MemorizePage
         totalItems,
         weakItemIds: res.weakCardIds,
       },
-      masteredIds: res.masteredCardIds || [],
-      weakIds: res.weakCardIds || [],
     });
   };
 
-  // Callback when Keyword Memorizer completes
   const handleKeywordComplete = async (res: KeywordMemorizeResult) => {
     await finalizeMemorizeSession({
       summaryStats: {
@@ -423,12 +440,9 @@ export default function MemorizePage({ currentNav, setCurrentNav }: MemorizePage
         totalItems: res.totalCards,
         weakItemIds: res.weakCardIds,
       },
-      masteredIds: res.masteredCardIds || [],
-      weakIds: res.weakCardIds || [],
     });
   };
 
-  // Callback when Translation Memorizer completes
   const handleTranslationComplete = async (res: TranslationMemorizeResult) => {
     await finalizeMemorizeSession({
       summaryStats: {
@@ -439,16 +453,15 @@ export default function MemorizePage({ currentNav, setCurrentNav }: MemorizePage
         totalItems: res.totalPairs,
         weakItemIds: res.weakPairIds,
       },
-      masteredIds: res.masteredPairIds || [],
-      weakIds: res.weakPairIds || [],
     });
   };
 
-  // Drill weak spots: filter cards down to only the ones that were missed
+  // Drill weak spots: filter cards down to only the ones that needed hints/retries
   const handleDrillWeakSpots = () => {
     if (!sessionStats?.weakItemIds || sessionStats.weakItemIds.length === 0) return;
     const weakSet = new Set(sessionStats.weakItemIds);
-    const filtered = cards.filter((c) => weakSet.has(c.id));
+    const sourceCards = cards.map((c) => latestCardsMapRef.current[c.id] || c);
+    const filtered = sourceCards.filter((c) => weakSet.has(c.id));
     if (filtered.length > 0) {
       setStagedSession({
         title: `${sessionTitle} (Weak Spots Drill)`,
@@ -461,9 +474,12 @@ export default function MemorizePage({ currentNav, setCurrentNav }: MemorizePage
   };
 
   const handleRetryAll = () => {
+    const sourceCards = (cards.length > 0 ? cards : activeCardsQueue).map(
+      (c) => latestCardsMapRef.current[c.id] || c
+    );
     setStagedSession({
       title: sessionTitle,
-      cards: cards.length > 0 ? cards : activeCardsQueue,
+      cards: sourceCards,
       quickPassage,
       mode: activeMode,
       source: "retry_all",
@@ -477,7 +493,7 @@ export default function MemorizePage({ currentNav, setCurrentNav }: MemorizePage
     setCurrentNav(originReturnNav || { page: "dashboard" });
   };
 
-  // Translation pairs adapter
+  // Translation pairs adapter (preserving FSRS + memorize_data snapshot fields)
   const translationPairs: TranslationPair[] = React.useMemo(() => {
     if (quickPassage) {
       const lines = quickPassage.text.split("\n");
@@ -500,10 +516,18 @@ export default function MemorizePage({ currentNav, setCurrentNav }: MemorizePage
       source: c.front,
       target: c.back,
       notes: c.tags,
+      state: c.state,
+      stability: c.stability,
+      difficulty: c.difficulty,
+      reps: c.reps,
+      lapses: c.lapses,
+      last_review: c.last_review,
+      next_review: c.next_review,
+      memorize_data: c.memorize_data,
     }));
   }, [quickPassage, activeCardsQueue]);
 
-  // Keyword cards adapter
+  // Keyword cards adapter (preserving FSRS + memorize_data snapshot fields)
   const keywordCards: KeywordCard[] = React.useMemo(() => {
     if (quickPassage) {
       return [
@@ -522,6 +546,14 @@ export default function MemorizePage({ currentNav, setCurrentNav }: MemorizePage
       front_image_url: c.front_image_url,
       back_image_url: c.back_image_url,
       image_url: c.image_url,
+      state: c.state,
+      stability: c.stability,
+      difficulty: c.difficulty,
+      reps: c.reps,
+      lapses: c.lapses,
+      last_review: c.last_review,
+      next_review: c.next_review,
+      memorize_data: c.memorize_data,
     }));
   }, [quickPassage, activeCardsQueue]);
 
@@ -565,8 +597,9 @@ export default function MemorizePage({ currentNav, setCurrentNav }: MemorizePage
               fullText={textPassage}
               cards={quickPassage ? undefined : keywordCards}
               settings={sessionSettings}
+              onCardOutcome={handleImmediateCardOutcome}
               onComplete={handleTextComplete}
-              onExit={() => setGameState("launcher")}
+              onExit={handleMidSessionExit}
             />
           )}
 
@@ -574,8 +607,9 @@ export default function MemorizePage({ currentNav, setCurrentNav }: MemorizePage
             <KeywordMemorizer
               cards={keywordCards}
               settings={sessionSettings}
+              onCardOutcome={handleImmediateCardOutcome}
               onComplete={handleKeywordComplete}
-              onExit={() => setGameState("launcher")}
+              onExit={handleMidSessionExit}
             />
           )}
 
@@ -583,8 +617,9 @@ export default function MemorizePage({ currentNav, setCurrentNav }: MemorizePage
             <TranslationMemorizer
               pairs={translationPairs.length > 0 ? translationPairs : [{ id: "1", source: "Hello", target: "Bonjour" }]}
               settings={sessionSettings}
+              onCardOutcome={handleImmediateCardOutcome}
               onComplete={handleTranslationComplete}
-              onExit={() => setGameState("launcher")}
+              onExit={handleMidSessionExit}
             />
           )}
         </>

@@ -60,6 +60,8 @@ pub struct Flashcard {
     pub back_image_url: Option<String>,
     #[serde(default)]
     pub diagram_data: Option<String>,
+    #[serde(default)]
+    pub memorize_data: Option<String>,
     pub updated_at: Option<String>,
 }
 

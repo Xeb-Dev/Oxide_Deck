@@ -5,7 +5,9 @@ import {
   HelpCircle,
   Eye,
   RotateCcw,
+  ChevronLeft,
   ChevronRight,
+  SkipForward,
   Sparkles,
   Check,
   X,
@@ -79,6 +81,14 @@ function isLabelMatch(userRaw: string, targetRaw: string): boolean {
   return false;
 }
 
+interface SavedWordsCardState {
+  typedValues: Record<number, string>;
+  solvedNumbers: number[];
+  revealedNumbers: number[];
+  wrongNumbers: number[];
+  checkedOnce: boolean;
+}
+
 export default function DiagramWordsMemorizer({
   title,
   cards,
@@ -98,12 +108,13 @@ export default function DiagramWordsMemorizer({
   const [detectingMissingLabels, setDetectingMissingLabels] = useState(false);
   const [detectError, setDetectError] = useState<string | null>(null);
 
-  // Session metrics
+  // Session metrics & per-card saved progress for Back / Skip navigation
   const startTimeRef = useRef<number>(Date.now());
   const [streak, setStreak] = useState(0);
   const [maxStreak, setMaxStreak] = useState(0);
   const [cardScores, setCardScores] = useState<Record<string, number>>({});
   const [weakCardSet, setWeakCardSet] = useState<Set<string>>(new Set());
+  const savedCardStatesRef = useRef<Record<string, SavedWordsCardState>>({});
 
   const inputRefs = useRef<Record<number, HTMLInputElement | null>>({});
 
@@ -117,20 +128,54 @@ export default function DiagramWordsMemorizer({
   const diagramSrc =
     activeCard?.back_image_url || activeCard?.front_image_url || activeCard?.image_url || null;
 
+  const persistCurrentWordsState = () => {
+    if (!activeCard) return;
+    savedCardStatesRef.current[activeCard.id] = {
+      typedValues,
+      solvedNumbers: Array.from(solvedNumbers),
+      revealedNumbers: Array.from(revealedNumbers),
+      wrongNumbers: Array.from(wrongNumbers),
+      checkedOnce,
+    };
+  };
+
   useEffect(() => {
-    setTypedValues({});
-    setSolvedNumbers(new Set());
-    setRevealedNumbers(new Set());
-    setWrongNumbers(new Set());
-    setCheckedOnce(false);
     setDetectError(null);
+    const saved = activeCard ? savedCardStatesRef.current[activeCard.id] : undefined;
     const parsed = activeCard ? parseDiagramData(activeCard.diagram_data) : { labels: [] };
-    const firstNum = parsed.labels[0]?.number ?? null;
-    setActiveLabelNum(firstNum);
-    if (firstNum) {
-      requestAnimationFrame(() => {
-        inputRefs.current[firstNum]?.focus();
-      });
+    if (saved) {
+      const restoredSolved = new Set(saved.solvedNumbers);
+      const restoredRevealed = new Set(saved.revealedNumbers);
+      setTypedValues(saved.typedValues);
+      setSolvedNumbers(restoredSolved);
+      setRevealedNumbers(restoredRevealed);
+      setWrongNumbers(new Set(saved.wrongNumbers));
+      setCheckedOnce(saved.checkedOnce);
+      const firstUnsolved =
+        parsed.labels.find(
+          (l) => !restoredSolved.has(l.number) && !restoredRevealed.has(l.number)
+        )?.number ??
+        parsed.labels[0]?.number ??
+        null;
+      setActiveLabelNum(firstUnsolved);
+      if (firstUnsolved && !restoredSolved.has(firstUnsolved) && !restoredRevealed.has(firstUnsolved)) {
+        requestAnimationFrame(() => {
+          inputRefs.current[firstUnsolved]?.focus();
+        });
+      }
+    } else {
+      setTypedValues({});
+      setSolvedNumbers(new Set());
+      setRevealedNumbers(new Set());
+      setWrongNumbers(new Set());
+      setCheckedOnce(false);
+      const firstNum = parsed.labels[0]?.number ?? null;
+      setActiveLabelNum(firstNum);
+      if (firstNum) {
+        requestAnimationFrame(() => {
+          inputRefs.current[firstNum]?.focus();
+        });
+      }
     }
   }, [cardIndex, activeCard?.id]);
 
@@ -269,9 +314,12 @@ export default function DiagramWordsMemorizer({
     try {
       setDetectingMissingLabels(true);
       setDetectError(null);
-      const info = await detectDiagramLabelsWithAI(diagramSrc);
+      const info = await detectDiagramLabelsWithAI(diagramSrc, undefined, undefined, {
+        title: activeCard.front,
+        notes: activeCard.back,
+      });
       if (info.labels.length === 0) {
-        setDetectError("AI did not find text labels on this image. You can add labels manually in Edit Diagram.");
+        setDetectError("AI could not identify parts on this image. You can add labels manually in Edit Diagram.");
         return;
       }
       const serialized = serializeDiagramData({ labels: info.labels });
@@ -296,7 +344,64 @@ export default function DiagramWordsMemorizer({
     }
   };
 
+  const finishWordsSession = (scoresMap: Record<string, number>, weakSet: Set<string>) => {
+    const scoresArr = cardList.map((c) => scoresMap[c.id] ?? 0);
+    const avgAccuracy =
+      scoresArr.length > 0
+        ? Math.round(scoresArr.reduce((a, b) => a + b, 0) / scoresArr.length)
+        : 0;
+    const masteredIds = cardList
+      .filter((c) => (scoresMap[c.id] ?? 0) >= 80 && !weakSet.has(c.id))
+      .map((c) => c.id);
+    const weakIds = cardList
+      .filter((c) => !masteredIds.includes(c.id))
+      .map((c) => c.id);
+
+    onComplete({
+      accuracyPct: avgAccuracy,
+      maxStreak,
+      timeSpentSeconds: Math.max(1, Math.round((Date.now() - startTimeRef.current) / 1000)),
+      itemsMastered: masteredIds.length,
+      totalItems: cardList.length,
+      masteredCardIds: masteredIds,
+      weakCardIds: weakIds,
+    });
+  };
+
+  const handlePreviousCard = () => {
+    if (cardIndex <= 0) return;
+    persistCurrentWordsState();
+    const totalLbls = labels.length;
+    if (totalLbls > 0 && (solvedNumbers.size > 0 || checkedOnce)) {
+      const score = Math.round((solvedNumbers.size / totalLbls) * 100);
+      setCardScores((prev) => ({ ...prev, [activeCard.id]: score }));
+    }
+    setCardIndex((idx) => idx - 1);
+  };
+
+  const handleSkipCard = () => {
+    persistCurrentWordsState();
+    const totalLbls = labels.length;
+    const score =
+      totalLbls > 0 ? Math.round((solvedNumbers.size / totalLbls) * 100) : 0;
+    const updatedScores = { ...cardScores, [activeCard.id]: score };
+    setCardScores(updatedScores);
+
+    const nextWeak = new Set(weakCardSet);
+    if (score < 80) {
+      nextWeak.add(activeCard.id);
+    }
+
+    if (cardIndex + 1 < cardList.length) {
+      setWeakCardSet(nextWeak);
+      setCardIndex((idx) => idx + 1);
+    } else {
+      finishWordsSession(updatedScores, nextWeak);
+    }
+  };
+
   const handleAdvanceCard = () => {
+    persistCurrentWordsState();
     const totalLbls = labels.length;
     const score =
       totalLbls > 0 ? Math.round((solvedNumbers.size / totalLbls) * 100) : 100;
@@ -312,27 +417,7 @@ export default function DiagramWordsMemorizer({
       setWeakCardSet(nextWeak);
       setCardIndex((idx) => idx + 1);
     } else {
-      const scoresArr = Object.values(updatedScores);
-      const avgAccuracy =
-        scoresArr.length > 0
-          ? Math.round(scoresArr.reduce((a, b) => a + b, 0) / scoresArr.length)
-          : 100;
-      const masteredIds = cardList
-        .filter((c) => (updatedScores[c.id] ?? 0) >= 80 && !nextWeak.has(c.id))
-        .map((c) => c.id);
-      const weakIds = cardList
-        .filter((c) => !masteredIds.includes(c.id))
-        .map((c) => c.id);
-
-      onComplete({
-        accuracyPct: avgAccuracy,
-        maxStreak,
-        timeSpentSeconds: Math.max(1, Math.round((Date.now() - startTimeRef.current) / 1000)),
-        itemsMastered: masteredIds.length,
-        totalItems: cardList.length,
-        masteredCardIds: masteredIds,
-        weakCardIds: weakIds,
-      });
+      finishWordsSession(updatedScores, nextWeak);
     }
   };
 
@@ -356,7 +441,18 @@ export default function DiagramWordsMemorizer({
           <ArrowLeft size={15} /> Exit Session
         </button>
 
-        <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+          <button
+            type="button"
+            className="notion-btn secondary"
+            style={{ padding: "5px 10px", fontSize: "0.8rem" }}
+            onClick={handlePreviousCard}
+            disabled={cardIndex === 0}
+            title="Go back to previous diagram"
+          >
+            <ChevronLeft size={15} /> Back
+          </button>
+
           <span
             style={{
               fontSize: "0.82rem",
@@ -367,13 +463,50 @@ export default function DiagramWordsMemorizer({
               color: "var(--accent-color)",
             }}
           >
-            🏷️ Purely the Words · Diagram {cardIndex + 1} / {cardList.length}
+            🏷️ Diagram {cardIndex + 1} / {cardList.length}
           </span>
+
           {labels.length > 0 && (
             <span style={{ fontSize: "0.84rem", fontWeight: 600, color: "var(--text-secondary)" }}>
               {solvedNumbers.size} / {labels.length} Solved
             </span>
           )}
+
+          <button
+            type="button"
+            className="notion-btn secondary"
+            style={{ padding: "5px 10px", fontSize: "0.8rem" }}
+            onClick={allAccountedFor || checkedOnce ? handleAdvanceCard : handleSkipCard}
+            title={
+              allAccountedFor || checkedOnce
+                ? cardIndex + 1 < cardList.length
+                  ? "Continue to next diagram"
+                  : "Finish session"
+                : cardIndex + 1 < cardList.length
+                  ? "Skip this diagram for now (you can come back with Back)"
+                  : "Skip and finish session"
+            }
+          >
+            {allAccountedFor || checkedOnce ? (
+              cardIndex + 1 < cardList.length ? (
+                <>
+                  Next <ChevronRight size={15} />
+                </>
+              ) : (
+                <>
+                  Finish <CheckCircle2 size={14} />
+                </>
+              )
+            ) : cardIndex + 1 < cardList.length ? (
+              <>
+                Skip <SkipForward size={14} />
+              </>
+            ) : (
+              <>
+                Skip & Finish <SkipForward size={14} />
+              </>
+            )}
+          </button>
         </div>
       </div>
 
@@ -460,7 +593,7 @@ export default function DiagramWordsMemorizer({
         >
           <div style={{ fontWeight: 600 }}>No numbered labels have been indexed on this diagram yet.</div>
           <div style={{ fontSize: "0.85rem", color: "var(--text-secondary)", maxWidth: "480px" }}>
-            Click below to have Vision AI automatically find and mask all labels on this diagram so you can memorise them right now!
+            Click below to have Vision AI automatically detect (or auto-fill missing/blank) labels on this diagram so you can memorise them right now!
           </div>
           {detectError && (
             <div style={{ fontSize: "0.82rem", color: "var(--danger-color)" }}>{detectError}</div>
@@ -473,7 +606,7 @@ export default function DiagramWordsMemorizer({
               disabled={detectingMissingLabels || !diagramSrc}
             >
               <Sparkles size={15} />{" "}
-              {detectingMissingLabels ? "Detecting Labels..." : "AI Auto-Detect & Mask Labels"}
+              {detectingMissingLabels ? "Detecting & Auto-Filling..." : "AI Auto-Detect & Fill Labels"}
             </button>
             <button type="button" className="notion-btn secondary" onClick={handleAdvanceCard}>
               Skip to Next Diagram <ChevronRight size={15} />
@@ -623,6 +756,15 @@ export default function DiagramWordsMemorizer({
             }}
           >
             <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+              <button
+                type="button"
+                className="notion-btn secondary"
+                onClick={handlePreviousCard}
+                disabled={cardIndex === 0}
+              >
+                <ChevronLeft size={15} /> Previous
+              </button>
+
               {!allAccountedFor && (
                 <button type="button" className="notion-btn" onClick={handleCheckAll}>
                   <CheckCircle2 size={15} /> Check Labels
@@ -640,7 +782,7 @@ export default function DiagramWordsMemorizer({
               )}
             </div>
 
-            {(allAccountedFor || checkedOnce) && (
+            {allAccountedFor || checkedOnce ? (
               <button type="button" className="notion-btn" onClick={handleAdvanceCard}>
                 {cardIndex + 1 < cardList.length ? (
                   <>
@@ -649,6 +791,18 @@ export default function DiagramWordsMemorizer({
                 ) : (
                   <>
                     Finish Session <CheckCircle2 size={16} />
+                  </>
+                )}
+              </button>
+            ) : (
+              <button type="button" className="notion-btn secondary" onClick={handleSkipCard}>
+                {cardIndex + 1 < cardList.length ? (
+                  <>
+                    Skip Diagram <SkipForward size={14} />
+                  </>
+                ) : (
+                  <>
+                    Skip & Finish <SkipForward size={14} />
                   </>
                 )}
               </button>

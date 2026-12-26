@@ -230,21 +230,28 @@ export default function MaskedDiagramViewer({
           const isSolved = Boolean(solvedLabelNumbers?.has(lbl.number));
           const isRevealed = Boolean(revealedLabelNumbers?.has(lbl.number));
           const isUnmaskedInStudy = mode === "study" && (isSolved || isRevealed);
+          const showFilledTextOverlay =
+            Boolean(lbl.auto_filled && lbl.text) &&
+            (isUnmaskedInStudy || mode === "edit" || mode === "preview");
 
           let bg = "#1e293b";
           let border = "2px solid #475569";
           let badgeBg = "#334155";
 
           if (mode === "edit" || mode === "preview") {
-            bg = isActive ? "rgba(35, 131, 226, 0.28)" : "rgba(15, 23, 42, 0.62)";
+            bg = showFilledTextOverlay
+              ? "rgba(255, 255, 255, 0.93)"
+              : isActive
+              ? "rgba(35, 131, 226, 0.28)"
+              : "rgba(15, 23, 42, 0.62)";
             border = isActive ? "2px solid var(--accent-color)" : "1.5px solid #2383e2";
             badgeBg = "var(--accent-color)";
           } else if (isSolved) {
-            bg = "rgba(16, 185, 129, 0.16)";
+            bg = showFilledTextOverlay ? "rgba(236, 253, 245, 0.95)" : "rgba(16, 185, 129, 0.16)";
             border = "2px solid #10b981";
             badgeBg = "#10b981";
           } else if (isRevealed) {
-            bg = "rgba(245, 158, 11, 0.18)";
+            bg = showFilledTextOverlay ? "rgba(255, 251, 235, 0.95)" : "rgba(245, 158, 11, 0.18)";
             border = "2px solid #f59e0b";
             badgeBg = "#f59e0b";
           } else if (isActive) {
@@ -263,7 +270,7 @@ export default function MaskedDiagramViewer({
               onLostPointerCapture={handleBoxPointerUp}
               title={
                 mode === "edit" || mode === "preview"
-                  ? `#${lbl.number}: ${lbl.text} (Drag to reposition)`
+                  ? `#${lbl.number}: ${lbl.text}${lbl.auto_filled ? " (AI Auto-Filled)" : ""}`
                   : isUnmaskedInStudy
                   ? `#${lbl.number}: ${lbl.text}`
                   : `Label #${lbl.number} — Click to type answer`
@@ -272,8 +279,11 @@ export default function MaskedDiagramViewer({
                 position: "absolute",
                 top: `${ymin / 10}%`,
                 left: `${xmin / 10}%`,
-                height: `${Math.max(2.2, (ymax - ymin) / 10)}%`,
-                width: `${Math.max(3.2, (xmax - xmin) / 10)}%`,
+                minHeight: `${Math.max(2.4, (ymax - ymin) / 10)}%`,
+                minWidth: `${Math.max(3.6, (xmax - xmin) / 10)}%`,
+                height: showFilledTextOverlay ? "auto" : `${Math.max(2.4, (ymax - ymin) / 10)}%`,
+                width: showFilledTextOverlay ? "auto" : `${Math.max(3.6, (xmax - xmin) / 10)}%`,
+                padding: showFilledTextOverlay ? "3px 7px" : undefined,
                 backgroundColor: bg,
                 border,
                 borderRadius: "5px",
@@ -287,6 +297,22 @@ export default function MaskedDiagramViewer({
                 touchAction: mode === "edit" ? "none" : "manipulation",
               }}
             >
+              {/* Rendered auto-filled label text when underlying diagram was blank */}
+              {showFilledTextOverlay && (
+                <span
+                  style={{
+                    color: "#0f172a",
+                    fontSize: "0.72rem",
+                    fontWeight: 700,
+                    lineHeight: 1.15,
+                    whiteSpace: "nowrap",
+                    pointerEvents: "none",
+                  }}
+                >
+                  {lbl.text}
+                </span>
+              )}
+
               {/* Number Badge */}
               <span
                 style={{

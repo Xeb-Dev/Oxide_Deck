@@ -2,8 +2,24 @@ import { useState, useEffect, useRef, useMemo } from "react";
 import {
   normalizeTextForMatch,
   levenshteinDistance,
+  evaluateExtremeRecallSimilarity,
   WordMatchOptions,
 } from "../../utils/memorizeDiff";
+import {
+  createMemorizeQueue,
+  getCurrentQueueCardId,
+  completeCardCleanly,
+  markCardKnownShortcut,
+  recordCardNeedsRetry,
+  skipCardForNow,
+  type MemorizeQueueState,
+} from "../../utils/memorizeQueue";
+import {
+  getMasteryBadgeMeta,
+  computeNextMemorizeDataAndRating,
+  serializeMemorizeData,
+  type MemorizeAttemptInput,
+} from "../../services/memorizeMastery";
 import { sounds } from "../../utils/soundEffects";
 import { MemorizeSessionSettings } from "../../services/memorizeSettings";
 import MathText from "../../components/MathText";
@@ -17,6 +33,8 @@ import {
   Undo2,
   RotateCcw,
   Clock,
+  Check,
+  Eye,
 } from "lucide-react";
 
 export interface TranslationPair {
@@ -24,6 +42,14 @@ export interface TranslationPair {
   source: string;
   target: string;
   notes?: string | null;
+  state?: number | null;
+  stability?: number | null;
+  difficulty?: number | null;
+  reps?: number | null;
+  lapses?: number | null;
+  last_review?: string | null;
+  next_review?: string | null;
+  memorize_data?: string | null;
 }
 
 export interface TranslationMemorizeResult {
@@ -39,6 +65,7 @@ export interface TranslationMemorizeResult {
 interface TranslationMemorizerProps {
   pairs: TranslationPair[];
   settings?: MemorizeSessionSettings;
+  onCardOutcome?: (cardId: string, attempt: MemorizeAttemptInput) => void;
   onComplete: (result: TranslationMemorizeResult) => void;
   onExit: () => void;
 }
@@ -73,7 +100,6 @@ function buildSpellingUnits(solution: string): { slots: SpellingSlot[]; tiles: S
   const chars = Array.from(solution.trim());
   const buildableCount = chars.filter((c) => !/\s/.test(c)).length;
 
-  // For long solutions (> 28 non-space chars), split into 2-char chunks per word so tiles stay tidy
   const useChunks = buildableCount > 28;
   const slots: SpellingSlot[] = [];
   const rawTiles: SpellingTile[] = [];
@@ -111,7 +137,6 @@ function buildSpellingUnits(solution: string): { slots: SpellingSlot[]; tiles: S
     });
   }
 
-  // Fisher-Yates shuffle
   const shuffled = [...rawTiles];
   for (let i = shuffled.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));
@@ -124,40 +149,61 @@ function buildSpellingUnits(solution: string): { slots: SpellingSlot[]; tiles: S
 export default function TranslationMemorizer({
   pairs,
   settings,
+  onCardOutcome,
   onComplete,
   onExit,
 }: TranslationMemorizerProps) {
   const [subMode, setSubMode] = useState<"match-grid" | "spelling-builder" | "bidirectional">(
-    settings?.translationSubMode || "match-grid"
+    settings?.extremeMode ? "bidirectional" : settings?.translationSubMode || "match-grid"
   );
+
+  useEffect(() => {
+    if (settings?.extremeMode) {
+      setSubMode("bidirectional");
+    }
+  }, [settings?.extremeMode]);
   const [directionMode, setDirectionMode] = useState<"source_to_target" | "target_to_source" | "mixed">(
     settings?.translationDirection || "source_to_target"
   );
 
-  // Queue for step-by-step sub-modes (spelling-builder & bidirectional)
-  const [pairQueue, setPairQueue] = useState<TranslationPair[]>(pairs);
-  const [activePairIdx, setActivePairIdx] = useState(0);
-  const [hasMistakeOnCurrentPair, setHasMistakeOnCurrentPair] = useState(false);
-  const [attemptsOnCurrentPair, setAttemptsOnCurrentPair] = useState(0);
-  const [cleanRecallCount, setCleanRecallCount] = useState<Record<string, number>>({});
+  const sessionSignature = useMemo(() => pairs.map((p) => p.id).join("|"), [pairs]);
+
+  const [pairSnapshots, setPairSnapshots] = useState<Record<string, TranslationPair>>(() =>
+    Object.fromEntries(pairs.map((p) => [p.id, p]))
+  );
+  const [queueState, setQueueState] = useState<MemorizeQueueState>(() =>
+    createMemorizeQueue(pairs.map((p) => p.id))
+  );
+
+  // Per-pair counters for step-by-step modes (typos NEVER count as hints!)
+  const [hintsUsedOnCurrentPair, setHintsUsedOnCurrentPair] = useState(0);
+  const [wrongAttemptsOnCurrentPair, setWrongAttemptsOnCurrentPair] = useState(0);
+
+  // Match-grid tracking
+  const [gridMatchedIds, setGridMatchedIds] = useState<Set<string>>(new Set());
+  const [gridHintedIds, setGridHintedIds] = useState<Set<string>>(new Set());
 
   useEffect(() => {
-    setPairQueue(pairs);
-    setActivePairIdx(0);
-    setHasMistakeOnCurrentPair(false);
-    setAttemptsOnCurrentPair(0);
-    setCleanRecallCount({});
-  }, [pairs]);
+    setPairSnapshots(Object.fromEntries(pairs.map((p) => [p.id, p])));
+    setQueueState(createMemorizeQueue(pairs.map((p) => p.id)));
+    setHintsUsedOnCurrentPair(0);
+    setWrongAttemptsOnCurrentPair(0);
+    setGridMatchedIds(new Set());
+    setGridHintedIds(new Set());
+    hasCompletedRef.current = false;
+  }, [sessionSignature]);
 
-  const currentPair = pairQueue[activePairIdx] || pairQueue[0] || pairs[0];
+  const activePairId = getCurrentQueueCardId(queueState);
+  const currentPair =
+    (activePairId ? pairSnapshots[activePairId] : undefined) || pairs[0];
 
   const isReversedForCurrentPair = useMemo(() => {
     if (directionMode === "target_to_source") return true;
     if (directionMode === "mixed") {
-      return activePairIdx % 2 === 1;
+      return (queueState.cursor + queueState.roundNumber) % 2 === 1;
     }
     return false;
-  }, [directionMode, activePairIdx]);
+  }, [directionMode, queueState.cursor, queueState.roundNumber]);
 
   const promptQuestion = currentPair
     ? isReversedForCurrentPair
@@ -173,8 +219,6 @@ export default function TranslationMemorizer({
   // Global Session State
   const [streak, setStreak] = useState(0);
   const [maxStreak, setMaxStreak] = useState(0);
-  const [matchedPairIds, setMatchedPairIds] = useState<Set<string>>(new Set());
-  const [weakPairIds, setWeakPairIds] = useState<string[]>([]);
   const [soundMuted, setSoundMuted] = useState(
     settings?.soundEffects === false ? true : sounds.isMuted()
   );
@@ -187,19 +231,24 @@ export default function TranslationMemorizer({
   const startTimeRef = useRef<number>(Date.now());
   const hasCompletedRef = useRef<boolean>(false);
 
+  const effectiveMasteredIds =
+    subMode === "match-grid" ? Array.from(gridMatchedIds) : queueState.masteredIds;
+  const effectiveWeakIds =
+    subMode === "match-grid" ? Array.from(gridHintedIds) : queueState.weakIds;
+
   const statsRef = useRef({
     maxStreak: 0,
-    matchedPairIds: new Set<string>(),
-    weakPairIds: [] as string[],
+    masteredIds: [] as string[],
+    weakIds: [] as string[],
   });
 
   useEffect(() => {
     statsRef.current = {
       maxStreak,
-      matchedPairIds,
-      weakPairIds,
+      masteredIds: effectiveMasteredIds,
+      weakIds: effectiveWeakIds,
     };
-  }, [maxStreak, matchedPairIds, weakPairIds]);
+  }, [maxStreak, effectiveMasteredIds, effectiveWeakIds]);
 
   // --- MATCH GRID STATES ---
   const totalBatches = Math.max(1, Math.ceil(pairs.length / MATCH_BATCH_SIZE));
@@ -218,6 +267,7 @@ export default function TranslationMemorizer({
   // --- BIDIRECTIONAL RECALL STATES ---
   const [userTyped, setUserTyped] = useState("");
   const [forgivingAccents, setForgivingAccents] = useState(settings?.forgivingAccents ?? true);
+  const [answerRevealedAsHint, setAnswerRevealedAsHint] = useState(false);
   const [feedbackNotice, setFeedbackNotice] = useState<{
     text: string;
     type: "success" | "warning" | "error";
@@ -233,7 +283,6 @@ export default function TranslationMemorizer({
     [settings?.caseSensitive, settings?.ignorePunctuation, forgivingAccents]
   );
 
-  // Sync mute state with settings
   useEffect(() => {
     if (settings?.soundEffects !== undefined) {
       const muted = !settings.soundEffects;
@@ -242,7 +291,6 @@ export default function TranslationMemorizer({
     }
   }, [settings?.soundEffects]);
 
-  // Cancel TTS on unmount
   useEffect(() => {
     return () => {
       if ("speechSynthesis" in window) {
@@ -251,7 +299,6 @@ export default function TranslationMemorizer({
     };
   }, []);
 
-  // Auto-pronounce prompt question
   useEffect(() => {
     if (settings?.autoPronounce && subMode !== "match-grid" && promptQuestion && "speechSynthesis" in window) {
       window.speechSynthesis.cancel();
@@ -259,7 +306,7 @@ export default function TranslationMemorizer({
       utterance.rate = settings.speechRate || 1.0;
       window.speechSynthesis.speak(utterance);
     }
-  }, [currentPair?.id, activePairIdx, subMode, promptQuestion, settings?.autoPronounce, settings?.speechRate]);
+  }, [currentPair?.id, queueState.cursor, queueState.roundNumber, subMode, promptQuestion, settings?.autoPronounce, settings?.speechRate]);
 
   // Initialize Match Grid batch when batch/mode/pairs change
   useEffect(() => {
@@ -269,10 +316,9 @@ export default function TranslationMemorizer({
         (matchBatchIdx + 1) * MATCH_BATCH_SIZE
       );
       const tiles: MatchTile[] = [];
-      const alreadyMatched = statsRef.current.matchedPairIds;
 
       batchSlice.forEach((p) => {
-        const matched = alreadyMatched.has(p.id);
+        const matched = gridMatchedIds.has(p.id);
         tiles.push({
           id: `s-${p.id}`,
           pairId: p.id,
@@ -299,7 +345,7 @@ export default function TranslationMemorizer({
       setWrongPairTileIds(null);
       setHintHighlightPairId(null);
     }
-  }, [subMode, pairs, matchBatchIdx]);
+  }, [subMode, sessionSignature, matchBatchIdx]);
 
   // Initialize Spelling Builder & Bidirectional when active pair or mode changes
   useEffect(() => {
@@ -313,10 +359,11 @@ export default function TranslationMemorizer({
       setFeedbackNotice(null);
     } else if (subMode === "bidirectional") {
       setUserTyped("");
+      setAnswerRevealedAsHint(false);
       setFeedbackNotice(null);
       setTimeout(() => inputRef.current?.focus(), 60);
     }
-  }, [subMode, currentPair?.id, activePairIdx, targetSolution]);
+  }, [subMode, currentPair?.id, queueState.cursor, queueState.roundNumber, targetSolution]);
 
   const toggleSound = () => {
     const next = sounds.toggleMute();
@@ -331,8 +378,24 @@ export default function TranslationMemorizer({
     window.speechSynthesis.speak(utterance);
   };
 
+  const applyLocalAttemptSnapshot = (pairId: string, attempt: MemorizeAttemptInput) => {
+    onCardOutcome?.(pairId, attempt);
+    setPairSnapshots((prev) => {
+      const existing = prev[pairId];
+      if (!existing) return prev;
+      const { nextData } = computeNextMemorizeDataAndRating(existing.memorize_data, attempt);
+      return {
+        ...prev,
+        [pairId]: {
+          ...existing,
+          memorize_data: serializeMemorizeData(nextData),
+        },
+      };
+    });
+  };
+
   const handleSessionComplete = (
-    overrideMatchedSet?: Set<string>,
+    overrideMasteredIds?: string[],
     overrideWeakIds?: string[]
   ) => {
     if (hasCompletedRef.current) return;
@@ -342,11 +405,10 @@ export default function TranslationMemorizer({
     }
     sounds.playLevelComplete();
 
-    const finalMatchedSet = overrideMatchedSet ?? statsRef.current.matchedPairIds;
-    const finalWeak = overrideWeakIds ?? statsRef.current.weakPairIds;
+    const masteredIds = overrideMasteredIds ?? statsRef.current.masteredIds;
+    const finalWeak = overrideWeakIds ?? statsRef.current.weakIds;
     const weakSet = new Set(finalWeak);
 
-    const masteredIds = Array.from(finalMatchedSet);
     const cleanCount = masteredIds.filter((id) => !weakSet.has(id)).length;
     const struggledCount = masteredIds.filter((id) => weakSet.has(id)).length;
     const weighted = cleanCount + struggledCount * 0.75;
@@ -367,7 +429,6 @@ export default function TranslationMemorizer({
     });
   };
 
-  // Countdown tick effect
   useEffect(() => {
     if (settings?.timerMode !== "countdown") return;
     const timer = setInterval(() => {
@@ -382,14 +443,12 @@ export default function TranslationMemorizer({
     return () => clearInterval(timer);
   }, [settings?.timerMode, settings?.countdownSeconds]);
 
-  // Trigger completion safely outside setState updater when countdown expires
   useEffect(() => {
     if (settings?.timerMode === "countdown" && countdownLeft === 0 && !hasCompletedRef.current) {
       handleSessionComplete();
     }
   }, [countdownLeft, settings?.timerMode]);
 
-  // Stopwatch tick effect
   useEffect(() => {
     if (settings?.timerMode !== "stopwatch") return;
     const timer = setInterval(() => {
@@ -420,11 +479,16 @@ export default function TranslationMemorizer({
 
     if (firstTile.pairId === tile.pairId && firstTile.type !== tile.type) {
       sounds.playMatchSuccess();
-      const nextMatched = new Set(statsRef.current.matchedPairIds);
+      const nextMatched = new Set(gridMatchedIds);
       nextMatched.add(tile.pairId);
-      setMatchedPairIds(nextMatched);
-      statsRef.current.matchedPairIds = nextMatched;
+      setGridMatchedIds(nextMatched);
       setHintHighlightPairId(null);
+
+      const usedHintForPair = gridHintedIds.has(tile.pairId) ? 1 : 0;
+      applyLocalAttemptSnapshot(tile.pairId, {
+        hintsUsed: usedHintForPair,
+        scaffoldLevelCompleted: 6,
+      });
 
       setGridTiles((prev) =>
         prev.map((t) => (t.pairId === tile.pairId ? { ...t, isMatched: true } : t))
@@ -450,21 +514,16 @@ export default function TranslationMemorizer({
           }, 550);
         } else {
           setTimeout(
-            () => handleSessionComplete(nextMatched, statsRef.current.weakPairIds),
+            () => handleSessionComplete(Array.from(nextMatched), Array.from(gridHintedIds)),
             550
           );
         }
       }
     } else {
+      // Misclicks do NOT mark weak unless Hint was used (No-Hint Rule!)
       sounds.playError();
       setStreak(0);
       setWrongPairTileIds([selectedTileId, tile.id]);
-
-      const nextWeak = [...statsRef.current.weakPairIds];
-      if (!nextWeak.includes(firstTile.pairId)) nextWeak.push(firstTile.pairId);
-      if (!nextWeak.includes(tile.pairId)) nextWeak.push(tile.pairId);
-      setWeakPairIds(nextWeak);
-      statsRef.current.weakPairIds = nextWeak;
 
       setTimeout(() => {
         setWrongPairTileIds(null);
@@ -478,89 +537,121 @@ export default function TranslationMemorizer({
     const unmatchedTile = gridTiles.find((t) => !t.isMatched);
     if (!unmatchedTile) return;
     setHintHighlightPairId(unmatchedTile.pairId);
-    if (!weakPairIds.includes(unmatchedTile.pairId)) {
-      const nextWeak = [...weakPairIds, unmatchedTile.pairId];
-      setWeakPairIds(nextWeak);
-      statsRef.current.weakPairIds = nextWeak;
-    }
+    setGridHintedIds((prev) => new Set(prev).add(unmatchedTile.pairId));
+    setStreak(0);
     sounds.playTileSnap();
     setTimeout(() => setHintHighlightPairId(null), 1800);
   };
 
-  // --- SHARED PAIR ADVANCE / ADAPTIVE RE-QUEUE (SPELLING BUILDER & BIDIRECTIONAL) ---
-  const completeCurrentPairStep = (hadMistakeOverride?: boolean) => {
-    if (!currentPair) return;
-    const hadMistake = hadMistakeOverride ?? hasMistakeOnCurrentPair;
-    const isClean = !hadMistake;
-    const nextClean = isClean ? (cleanRecallCount[currentPair.id] || 0) + 1 : 0;
-    const targetClean = settings?.masteryTarget || 1;
-
-    let nextQueue = [...pairQueue];
-    const nextMatchedSet = new Set(statsRef.current.matchedPairIds);
-
-    if (settings?.adaptiveMastery && (!isClean || nextClean < targetClean)) {
-      setCleanRecallCount((prev) => ({ ...prev, [currentPair.id]: nextClean }));
-      const remainingSlots = nextQueue.length - (activePairIdx + 1);
-      const offset = Math.min(remainingSlots, Math.floor(Math.random() * 2) + 2);
-      nextQueue.splice(activePairIdx + 1 + offset, 0, currentPair);
-      setPairQueue(nextQueue);
-    } else {
-      setCleanRecallCount((prev) => ({ ...prev, [currentPair.id]: nextClean }));
-      nextMatchedSet.add(currentPair.id);
-      setMatchedPairIds(nextMatchedSet);
-      statsRef.current.matchedPairIds = nextMatchedSet;
+  // --- STEP-BY-STEP QUEUE TRANSITION (SPELLING BUILDER & BIDIRECTIONAL) ---
+  const commitStepQueueTransition = (nextQ: MemorizeQueueState, delayMs = 550) => {
+    if (nextQ.finished) {
+      if (delayMs > 0) {
+        setTimeout(() => {
+          setQueueState(nextQ);
+          handleSessionComplete(nextQ.masteredIds, nextQ.weakIds);
+        }, delayMs);
+      } else {
+        setQueueState(nextQ);
+        handleSessionComplete(nextQ.masteredIds, nextQ.weakIds);
+      }
+      return;
     }
 
-    if (activePairIdx < nextQueue.length - 1) {
+    if (delayMs > 0) {
       setTimeout(() => {
-        setActivePairIdx((p) => p + 1);
-        setHasMistakeOnCurrentPair(false);
-        setAttemptsOnCurrentPair(0);
+        setQueueState(nextQ);
+        setHintsUsedOnCurrentPair(0);
+        setWrongAttemptsOnCurrentPair(0);
         setUserTyped("");
+        setAnswerRevealedAsHint(false);
         setFeedbackNotice(null);
-      }, 650);
+      }, delayMs);
     } else {
-      setTimeout(
-        () => handleSessionComplete(nextMatchedSet, statsRef.current.weakPairIds),
-        550
-      );
+      setQueueState(nextQ);
+      setHintsUsedOnCurrentPair(0);
+      setWrongAttemptsOnCurrentPair(0);
+      setUserTyped("");
+      setAnswerRevealedAsHint(false);
+      setFeedbackNotice(null);
     }
   };
 
-  const recordPairMistake = () => {
-    setHasMistakeOnCurrentPair(true);
-    let nextWeak = statsRef.current.weakPairIds;
-    if (currentPair && !nextWeak.includes(currentPair.id)) {
-      nextWeak = [...nextWeak, currentPair.id];
-      setWeakPairIds(nextWeak);
-      statsRef.current.weakPairIds = nextWeak;
-    }
+  const completeCurrentPairStep = (overrideHintsUsed?: number) => {
+    if (!currentPair) return;
+    const effectiveHints = overrideHintsUsed ?? hintsUsedOnCurrentPair;
 
-    const nextAttempts = attemptsOnCurrentPair + 1;
-    setAttemptsOnCurrentPair(nextAttempts);
+    applyLocalAttemptSnapshot(currentPair.id, {
+      hintsUsed: effectiveHints,
+      scaffoldLevelCompleted: 6,
+    });
+
+    if (effectiveHints === 0) {
+      const nextQ = completeCardCleanly(queueState, currentPair.id, {
+        adaptiveMastery: settings?.adaptiveMastery ?? true,
+        masteryTarget: settings?.masteryTarget || 1,
+        requeueStrategy: settings?.requeueStrategy ?? "round_waves",
+      });
+      commitStepQueueTransition(nextQ, 550);
+    } else {
+      const nextQ = recordCardNeedsRetry(queueState, currentPair.id, {
+        adaptiveMastery: settings?.adaptiveMastery ?? true,
+        requeueStrategy: settings?.requeueStrategy ?? "round_waves",
+      });
+      commitStepQueueTransition(nextQ, 550);
+    }
+  };
+
+  /**
+   * Typos / wrong tile picks do NOT mark weak unless strict numeric maxAttempts was exhausted!
+   */
+  const recordNonPenalizingPairTypo = () => {
+    const nextTries = wrongAttemptsOnCurrentPair + 1;
+    setWrongAttemptsOnCurrentPair(nextTries);
 
     const maxAllowed = settings?.maxAttempts;
-    if (typeof maxAllowed === "number" && nextAttempts >= maxAllowed) {
-      let nextQueue = [...pairQueue];
-      if (settings?.adaptiveMastery && currentPair) {
-        setCleanRecallCount((prev) => ({ ...prev, [currentPair.id]: 0 }));
-        const remainingSlots = nextQueue.length - (activePairIdx + 1);
-        const offset = Math.min(remainingSlots, 2);
-        nextQueue.splice(activePairIdx + 1 + offset, 0, currentPair);
-        setPairQueue(nextQueue);
-      }
-      setTimeout(() => {
-        if (activePairIdx < nextQueue.length - 1) {
-          setActivePairIdx((p) => p + 1);
-          setHasMistakeOnCurrentPair(false);
-          setAttemptsOnCurrentPair(0);
-          setUserTyped("");
-          setFeedbackNotice(null);
-        } else {
-          handleSessionComplete(statsRef.current.matchedPairIds, nextWeak);
-        }
-      }, 800);
+    if (typeof maxAllowed === "number" && nextTries >= maxAllowed && currentPair) {
+      setFeedbackNotice({
+        text: `Max attempts reached — Target: "${targetSolution}" (queued for retry)`,
+        type: "warning",
+      });
+      applyLocalAttemptSnapshot(currentPair.id, {
+        hintsUsed: hintsUsedOnCurrentPair,
+        failedMaxAttempts: true,
+      });
+      const nextQ = recordCardNeedsRetry(queueState, currentPair.id, {
+        adaptiveMastery: settings?.adaptiveMastery ?? true,
+        requeueStrategy: settings?.requeueStrategy ?? "round_waves",
+      });
+      commitStepQueueTransition(nextQ, 900);
     }
+  };
+
+  // --- SKIP FOR NOW (Defers to end of round without fake FSRS / fake mastery!) ---
+  const handleSkipPairForNow = () => {
+    if (!currentPair) return;
+    sounds.playTileSnap();
+    const nextQ = skipCardForNow(queueState, currentPair.id);
+    commitStepQueueTransition(nextQ, 0);
+  };
+
+  // --- I KNOW THIS (Immediate retirement as known + saves Easy/Mastered to SQLite!) ---
+  const handleMarkPairKnown = () => {
+    if (!currentPair) return;
+    sounds.playMatchSuccess();
+    const nextStreak = streak + 1;
+    setStreak(nextStreak);
+    if (nextStreak > maxStreak) {
+      setMaxStreak(nextStreak);
+      statsRef.current.maxStreak = nextStreak;
+    }
+    applyLocalAttemptSnapshot(currentPair.id, {
+      hintsUsed: 0,
+      knownShortcut: true,
+      scaffoldLevelCompleted: 6,
+    });
+    const nextQ = markCardKnownShortcut(queueState, currentPair.id);
+    commitStepQueueTransition(nextQ, 0);
   };
 
   // --- SPELLING BUILDER LOGIC ---
@@ -583,7 +674,6 @@ export default function TranslationMemorizer({
     const expectedNorm = normalizeTextForMatch(nextUnfilledSlot.expected, compareOpts);
     const tileNorm = normalizeTextForMatch(tile.text, compareOpts);
 
-    // Fallback direct compare for standalone punctuation tiles when ignorePunctuation is true
     const matches =
       expectedNorm.length > 0
         ? tileNorm === expectedNorm
@@ -611,7 +701,13 @@ export default function TranslationMemorizer({
       );
       if (allFilled) {
         sounds.playMatchSuccess();
-        setFeedbackNotice({ text: `Mastered: "${targetSolution}"`, type: "success" });
+        setFeedbackNotice({
+          text:
+            hintsUsedOnCurrentPair === 0
+              ? `Remembered: "${targetSolution}"`
+              : `Completed with hint (queued for retry): "${targetSolution}"`,
+          type: hintsUsedOnCurrentPair === 0 ? "success" : "warning",
+        });
         completeCurrentPairStep();
       }
     } else {
@@ -619,7 +715,7 @@ export default function TranslationMemorizer({
       setStreak(0);
       setSpellingErrorTileId(tile.id);
       setTimeout(() => setSpellingErrorTileId(null), 400);
-      recordPairMistake();
+      recordNonPenalizingPairTypo();
     }
   };
 
@@ -662,12 +758,9 @@ export default function TranslationMemorizer({
       );
 
     if (!matchingTile) return;
-    setHasMistakeOnCurrentPair(true);
-    if (currentPair && !weakPairIds.includes(currentPair.id)) {
-      const nextWeak = [...weakPairIds, currentPair.id];
-      setWeakPairIds(nextWeak);
-      statsRef.current.weakPairIds = nextWeak;
-    }
+    const nextHints = hintsUsedOnCurrentPair + 1;
+    setHintsUsedOnCurrentPair(nextHints);
+    setStreak(0);
 
     sounds.playTileSnap();
     const updatedMap = {
@@ -682,12 +775,14 @@ export default function TranslationMemorizer({
     );
     if (allFilled) {
       sounds.playMatchSuccess();
-      setFeedbackNotice({ text: `Completed: "${targetSolution}"`, type: "warning" });
-      completeCurrentPairStep(true);
+      setFeedbackNotice({
+        text: `Completed with hint (queued for retry): "${targetSolution}"`,
+        type: "warning",
+      });
+      completeCurrentPairStep(nextHints);
     }
   };
 
-  // Allow keyboard typing directly into Spelling Builder when active
   useEffect(() => {
     if (subMode !== "spelling-builder") return;
     const onKey = (e: KeyboardEvent) => {
@@ -753,14 +848,21 @@ export default function TranslationMemorizer({
       nextRevealLen = Math.min(targetSolution.length, targetPrefix.length + 1);
     }
     setUserTyped(targetSolution.slice(0, nextRevealLen));
-    setHasMistakeOnCurrentPair(true);
-    if (currentPair && !weakPairIds.includes(currentPair.id)) {
-      const nextWeak = [...weakPairIds, currentPair.id];
-      setWeakPairIds(nextWeak);
-      statsRef.current.weakPairIds = nextWeak;
-    }
+    setHintsUsedOnCurrentPair((h) => h + 1);
+    setStreak(0);
     sounds.playTileSnap();
     inputRef.current?.focus();
+  };
+
+  const handleRevealFullTranslationAsHint = () => {
+    setAnswerRevealedAsHint(true);
+    setHintsUsedOnCurrentPair((h) => Math.max(1, h + 1));
+    setStreak(0);
+    setFeedbackNotice({
+      text: `Answer: "${targetSolution}" — type it above or click Queue for Retry to continue.`,
+      type: "warning",
+    });
+    sounds.playTileSnap();
   };
 
   const handleCheckTranslation = () => {
@@ -768,7 +870,12 @@ export default function TranslationMemorizer({
     const cleanUser = normalizeTextForMatch(userTyped, matchOptions);
     const cleanTarget = normalizeTextForMatch(targetSolution, matchOptions);
 
-    if (cleanUser === cleanTarget) {
+    const extremeThreshold = settings?.extremeSimilarityThreshold || 80;
+    const extremeEval = settings?.extremeMode
+      ? evaluateExtremeRecallSimilarity(targetSolution, userTyped, matchOptions, extremeThreshold)
+      : null;
+
+    if (cleanUser === cleanTarget || (extremeEval && extremeEval.passed)) {
       sounds.playMatchSuccess();
       const nextStreak = streak + 1;
       setStreak(nextStreak);
@@ -778,7 +885,12 @@ export default function TranslationMemorizer({
       }
       if (nextStreak % 5 === 0) sounds.playStreak();
 
-      if (forgivingAccents && userTyped.trim() !== targetSolution.trim()) {
+      if (extremeEval && cleanUser !== cleanTarget) {
+        setFeedbackNotice({
+          text: `Passed Extreme Similarity (${extremeEval.similarityPct}%)! Target: "${targetSolution}"`,
+          type: "success",
+        });
+      } else if (forgivingAccents && userTyped.trim() !== targetSolution.trim()) {
         setFeedbackNotice({
           text: `Correct! Note exact spelling/accents: "${targetSolution}"`,
           type: "warning",
@@ -791,58 +903,39 @@ export default function TranslationMemorizer({
     } else {
       sounds.playError();
       setStreak(0);
-      recordPairMistake();
 
-      const dist = levenshteinDistance(cleanUser, cleanTarget, settings?.caseSensitive ?? false);
-      if (dist <= 2) {
+      if (extremeEval) {
         setFeedbackNotice({
-          text: `Close! Check spelling. Target: "${targetSolution}"`,
-          type: "warning",
-        });
-      } else {
-        setFeedbackNotice({
-          text: `Incorrect. Expected: "${targetSolution}"`,
+          text: `Similarity: ${extremeEval.similarityPct}% (need ${extremeThreshold}%). Refine your recall and press Enter!`,
           type: "error",
         });
+      } else {
+        const dist = levenshteinDistance(cleanUser, cleanTarget, settings?.caseSensitive ?? false);
+        if (dist <= 2) {
+          setFeedbackNotice({
+            text: "Almost! Fix the typo and press Enter again (no hint penalty unless you reveal).",
+            type: "warning",
+          });
+        } else {
+          setFeedbackNotice({
+            text: answerRevealedAsHint
+              ? `Target: "${targetSolution}"`
+              : "Not quite — try again, Reveal Letter, or Reveal Answer.",
+            type: "error",
+          });
+        }
       }
+      recordNonPenalizingPairTypo();
     }
   };
 
-  const handleNextPair = () => {
-    if (!currentPair) return;
-    sounds.playMatchSuccess();
+  const isRetryRound = subMode !== "match-grid" && queueState.roundNumber > 1;
+  const isDeferredPass =
+    subMode !== "match-grid" &&
+    currentPair &&
+    queueState.deferredInRoundIds.includes(currentPair.id);
+  const masteryBadge = getMasteryBadgeMeta(currentPair);
 
-    const nextMatched = new Set(statsRef.current.matchedPairIds);
-    nextMatched.add(currentPair.id);
-    setMatchedPairIds(nextMatched);
-    statsRef.current.matchedPairIds = nextMatched;
-
-    const nextStreak = streak + 1;
-    setStreak(nextStreak);
-    if (nextStreak > maxStreak) {
-      setMaxStreak(nextStreak);
-      statsRef.current.maxStreak = nextStreak;
-    }
-
-    const filteredWeak = statsRef.current.weakPairIds.filter((id) => id !== currentPair.id);
-    setWeakPairIds(filteredWeak);
-    statsRef.current.weakPairIds = filteredWeak;
-
-    const targetClean = settings?.masteryTarget || 1;
-    setCleanRecallCount((prev) => ({ ...prev, [currentPair.id]: targetClean }));
-    setHasMistakeOnCurrentPair(false);
-    setAttemptsOnCurrentPair(0);
-
-    if (activePairIdx < pairQueue.length - 1) {
-      setActivePairIdx((p) => p + 1);
-      setUserTyped("");
-      setFeedbackNotice(null);
-    } else {
-      handleSessionComplete(nextMatched, filteredWeak);
-    }
-  };
-
-  const isRetryPair = subMode !== "match-grid" && activePairIdx >= pairs.length;
   const formatClock = (secs: number) =>
     `${Math.floor(secs / 60)}:${(secs % 60).toString().padStart(2, "0")}`;
 
@@ -880,8 +973,8 @@ export default function TranslationMemorizer({
 
       {/* Header */}
       <div className="memorize-header">
-        <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
-          <button className="notion-btn secondary" onClick={onExit} title="Exit to Launcher">
+        <div style={{ display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" }}>
+          <button className="notion-btn secondary" onClick={onExit} title="Exit (progress so far is already saved)">
             ← Exit
           </button>
           <div>
@@ -891,10 +984,28 @@ export default function TranslationMemorizer({
             <h2 style={{ margin: 0, fontSize: "1.15rem", fontWeight: 700 }}>
               {subMode === "match-grid"
                 ? `Match Grid Rush (Round ${matchBatchIdx + 1}/${totalBatches})`
-                : `Pair ${Math.min(matchedPairIds.size + 1, pairs.length)} of ${pairs.length}`}
+                : isRetryRound
+                  ? `Round ${queueState.roundNumber} Retry (${queueState.cursor + 1} of ${queueState.activeRoundIds.length})`
+                  : `Pair ${queueState.cursor + 1} of ${queueState.activeRoundIds.length}`}
             </h2>
           </div>
-          {isRetryPair && (
+
+          {subMode !== "match-grid" && (
+            <span
+              style={{
+                fontSize: "0.73rem",
+                fontWeight: 700,
+                padding: "3px 9px",
+                borderRadius: "99px",
+                backgroundColor: masteryBadge.bg,
+                color: masteryBadge.color,
+              }}
+            >
+              {masteryBadge.label}
+            </span>
+          )}
+
+          {isRetryRound && (
             <span
               style={{
                 fontSize: "0.72rem",
@@ -905,7 +1016,22 @@ export default function TranslationMemorizer({
                 color: "var(--warning-color)",
               }}
             >
-              Adaptive Retry
+              🌊 Round {queueState.roundNumber} Wave
+            </span>
+          )}
+
+          {isDeferredPass && !isRetryRound && (
+            <span
+              style={{
+                fontSize: "0.72rem",
+                fontWeight: 700,
+                padding: "3px 8px",
+                borderRadius: "99px",
+                backgroundColor: "rgba(100, 116, 139, 0.14)",
+                color: "var(--text-secondary)",
+              }}
+            >
+              Deferred Pair
             </span>
           )}
         </div>
@@ -968,7 +1094,7 @@ export default function TranslationMemorizer({
                 </button>
               )}
               <span style={{ fontSize: "0.85rem", fontWeight: 700, color: "var(--accent-color)" }}>
-                {matchedPairIds.size} / {pairs.length} Pairs Cleared
+                {gridMatchedIds.size} / {pairs.length} Pairs Cleared
               </span>
             </div>
           </div>
@@ -1031,7 +1157,7 @@ export default function TranslationMemorizer({
               </button>
             </div>
             <span style={{ fontSize: "0.78rem", color: "var(--text-muted)" }}>
-              Click letter tiles or type directly on your keyboard
+              Click letter tiles or type on your keyboard (typos don't penalize recall unless you use Hint)
             </span>
           </div>
 
@@ -1066,7 +1192,7 @@ export default function TranslationMemorizer({
                     style={{ fontSize: "0.78rem", padding: "4px 8px" }}
                     onClick={handleSpellingHint}
                     disabled={!nextUnfilledSlot}
-                    title="Fill next character (Tab)"
+                    title="Fill next character (Tab — marks pair for retry)"
                   >
                     <HelpCircle size={13} /> Hint
                   </button>
@@ -1158,10 +1284,23 @@ export default function TranslationMemorizer({
             </div>
           )}
 
-          <div style={{ display: "flex", gap: "10px", marginTop: "14px" }}>
-            <button className="notion-btn secondary" onClick={handleNextPair}>
-              Skip Pair <ChevronRight size={14} />
-            </button>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "10px", marginTop: "14px", flexWrap: "wrap" }}>
+            <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+              <button type="button" className="notion-btn secondary" onClick={handleSkipPairForNow}>
+                Skip for Now <ChevronRight size={14} />
+              </button>
+              <button
+                type="button"
+                className="notion-btn secondary"
+                onClick={handleMarkPairKnown}
+                style={{ color: "var(--success-color)", borderColor: "rgba(16, 185, 129, 0.35)" }}
+              >
+                <Check size={14} /> I Know This
+              </button>
+            </div>
+            <span style={{ fontSize: "0.85rem", color: "var(--text-secondary)", fontWeight: 600 }}>
+              Mastered {queueState.masteredIds.length} of {pairs.length}
+            </span>
           </div>
         </div>
       )}
@@ -1266,18 +1405,61 @@ export default function TranslationMemorizer({
             </div>
           )}
 
-          <div style={{ display: "flex", gap: "10px", marginTop: "16px", flexWrap: "wrap" }}>
-            <button className="notion-btn" onClick={handleCheckTranslation}>
-              <CheckCircle2 size={16} /> Check Answer
-            </button>
-            {settings?.allowHints !== false && (
-              <button className="notion-btn secondary" onClick={handleBidirectionalHint}>
-                <HelpCircle size={15} /> Reveal Letter
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "10px", marginTop: "16px", flexWrap: "wrap" }}>
+            <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+              <button type="button" className="notion-btn" onClick={handleCheckTranslation}>
+                <CheckCircle2 size={16} /> {settings?.extremeMode ? "Check Similarity" : "Check Answer"}
               </button>
-            )}
-            <button className="notion-btn secondary" onClick={handleNextPair}>
-              Skip Pair <ChevronRight size={14} />
-            </button>
+              {settings?.allowHints !== false && !settings?.extremeMode && (
+                <>
+                  <button type="button" className="notion-btn secondary" onClick={handleBidirectionalHint}>
+                    <HelpCircle size={15} /> Reveal Letter (Hint)
+                  </button>
+                  {!answerRevealedAsHint ? (
+                    <button type="button" className="notion-btn secondary" onClick={handleRevealFullTranslationAsHint}>
+                      <Eye size={15} /> Reveal Answer (Hint)
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="notion-btn secondary"
+                      onClick={() => completeCurrentPairStep(Math.max(1, hintsUsedOnCurrentPair))}
+                    >
+                      Queue for Retry & Next <ChevronRight size={14} />
+                    </button>
+                  )}
+                </>
+              )}
+              {settings?.extremeMode && (
+                !answerRevealedAsHint ? (
+                  <button type="button" className="notion-btn secondary" onClick={handleRevealFullTranslationAsHint}>
+                    <Eye size={15} /> Give Up & View Target (Queues Retry)
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="notion-btn secondary"
+                    onClick={() => completeCurrentPairStep(Math.max(1, hintsUsedOnCurrentPair))}
+                  >
+                    Queue for Retry & Next <ChevronRight size={14} />
+                  </button>
+                )
+              )}
+            </div>
+
+            <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+              <button type="button" className="notion-btn secondary" onClick={handleSkipPairForNow}>
+                Skip for Now <ChevronRight size={14} />
+              </button>
+              <button
+                type="button"
+                className="notion-btn secondary"
+                onClick={handleMarkPairKnown}
+                style={{ color: "var(--success-color)", borderColor: "rgba(16, 185, 129, 0.35)" }}
+              >
+                <Check size={14} /> I Know This
+              </button>
+            </div>
           </div>
         </div>
       )}

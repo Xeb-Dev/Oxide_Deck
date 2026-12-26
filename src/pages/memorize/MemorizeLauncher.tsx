@@ -193,7 +193,7 @@ export default function MemorizeLauncher({
             </div>
             <h3 style={{ margin: "12px 0 4px 0", fontSize: "1.1rem" }}>📖 Text Memoriser</h3>
             <p style={{ margin: 0, fontSize: "0.84rem", color: "var(--text-secondary)", lineHeight: 1.45 }}>
-              For speeches, poetry, articles, and long definitions. Uses the <strong>5-Level Vanishing Scaffold</strong> and <strong>First-Letter Stepping</strong>.
+              For speeches, poetry, articles, and long definitions. Uses the <strong>6-Level Vanishing Ladder</strong> and <strong>First-Letter Stepping</strong>.
             </p>
           </div>
 
@@ -210,7 +210,7 @@ export default function MemorizeLauncher({
             </div>
             <h3 style={{ margin: "12px 0 4px 0", fontSize: "1.1rem" }}>🎯 Word-for-Word Keywords</h3>
             <p style={{ margin: 0, fontSize: "0.84rem", color: "var(--text-secondary)", lineHeight: 1.45 }}>
-              For mark schemes, formulas, and exact phrasing. Features <strong>Spatial Tile Scramble</strong>, <strong>Vanishing Letters</strong>, and <strong>Verbatim Diff-Racer</strong>.
+              For mark schemes, formulas, and exact phrasing. Features <strong>Spatial Tile Scramble</strong>, <strong>Vanishing Ladder</strong>, and <strong>Verbatim Diff-Racer</strong>.
             </p>
           </div>
 

@@ -24,12 +24,30 @@ export interface DiagramLabel {
   id: string;
   number: number;
   text: string;
-  /** Normalized 0..1000 [ymin, xmin, ymax, xmax] bounding box over the label on the diagram image */
+  /** Normalized 0..1000 [ymin, xmin, ymax, xmax] bounding box over the label or blank box/part on the diagram image */
   box_2d?: [number, number, number, number] | null;
+  /** True when the original diagram image had a blank box/line/placeholder or no text and AI auto-filled the label */
+  auto_filled?: boolean;
 }
 
 export interface DiagramData {
   labels: DiagramLabel[];
+}
+
+export interface CardMemorizeData {
+  /** Continuous 0..100 active word-for-word mastery EWMA */
+  masteryScore: number;
+  /** Consecutive 0-hint completions across sessions */
+  cleanStreak: number;
+  /** Total completed Memorise attempts */
+  totalReps: number;
+  /** Attempts where >= 1 hint / peek / max-attempt failure occurred */
+  hintedReps: number;
+  /** Highest vanishing ladder level (1..6) completed cleanly without hints */
+  bestScaffoldLevel: 1 | 2 | 3 | 4 | 5 | 6;
+  lastOutcome: 'clean' | 'known_shortcut' | 'hinted' | 'failed';
+  /** ISO timestamp used for sync conflict resolution */
+  lastMemorizeAt: string;
 }
 
 export interface Deck {
@@ -73,6 +91,7 @@ export interface Flashcard {
   front_image_url?: string | null;
   back_image_url?: string | null;
   diagram_data?: string | null;
+  memorize_data?: string | null;
 }
 
 export interface RevisionHistory {

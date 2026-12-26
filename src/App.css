@@ -297,6 +297,7 @@ body {
 /* Main Workspace Area */
 .main-workspace {
   flex: 1;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -414,8 +415,12 @@ body {
 
 .workspace-content {
   flex: 1;
+  width: 100%;
   overflow-y: auto;
   padding: 40px 60px;
+}
+
+.workspace-content-inner {
   max-width: 1000px;
   width: 100%;
   margin: 0 auto;
@@ -1307,6 +1312,8 @@ select.form-input:disabled {
 /* 4. Due Decks Tile */
 .bento-due-decks-tile {
   grid-column: span 5;
+  container-type: inline-size;
+  container-name: due-decks;
 }
 
 .bento-due-pill-danger {
@@ -1316,6 +1323,8 @@ select.form-input:disabled {
   background-color: var(--danger-light);
   padding: 3px 8px;
   border-radius: 9999px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .bento-due-deck-list {
@@ -1326,13 +1335,14 @@ select.form-input:disabled {
 
 .bento-deck-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   padding: 8px 10px;
   background-color: var(--bg-primary);
   border: 1px solid var(--border-color);
   border-radius: 8px;
-  gap: 8px;
+  gap: 8px 10px;
   transition: all var(--transition-fast);
 }
 
@@ -1346,7 +1356,7 @@ select.form-input:disabled {
   align-items: center;
   gap: 8px;
   min-width: 0;
-  flex: 1;
+  flex: 1 1 150px;
 }
 
 .bento-deck-avatar {
@@ -1356,6 +1366,7 @@ select.form-input:disabled {
 
 .bento-deck-text-group {
   min-width: 0;
+  flex: 1;
 }
 
 .bento-deck-title {
@@ -1375,9 +1386,11 @@ select.form-input:disabled {
 
 .bento-deck-row-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
-  flex-shrink: 0;
+  max-width: 100%;
+  margin-inline-start: auto;
 }
 
 .bento-deck-action-btn {
@@ -1389,7 +1402,33 @@ select.form-input:disabled {
   background-color: var(--bg-primary);
   color: var(--text-primary);
   cursor: pointer;
+  white-space: nowrap;
   transition: all var(--transition-fast);
+}
+
+@container due-decks (max-width: 430px) {
+  .bento-deck-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .bento-deck-row-left {
+    flex: 1 1 auto;
+    width: 100%;
+  }
+
+  .bento-deck-row-actions {
+    width: 100%;
+    margin-inline-start: 0;
+    gap: 6px;
+  }
+
+  .bento-deck-action-btn {
+    flex: 1 1 auto;
+    text-align: center;
+    padding: 5px 8px;
+  }
 }
 
 .bento-deck-action-btn.primary {
@@ -2390,6 +2429,9 @@ select.form-input:disabled {
 
   .workspace-content {
     padding: 24px 20px;
+  }
+
+  .workspace-content-inner {
     gap: 24px;
   }
 
@@ -2426,6 +2468,9 @@ select.form-input:disabled {
   /* Revision page mobile scroll-less layout */
   .workspace-content:has(.revision-container) {
     padding: 10px 14px !important;
+  }
+
+  .workspace-content:has(.revision-container) .workspace-content-inner {
     gap: 8px !important;
   }
 
@@ -2802,6 +2847,9 @@ select.form-input:disabled {
 @media (max-width: 768px) {
   .workspace-content {
     padding: 16px 16px calc(24px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .workspace-content-inner {
     gap: 20px;
   }
 
